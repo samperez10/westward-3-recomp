@@ -477,10 +477,10 @@ GL_FN(w_glViewport) {
     if (x == 0 && y == 0 && w >= 640 && h >= 480 && w <= 2048 && h <= 2048) {
         /* Guard against mid-frame sub-viewports (e.g. 1024x768 GUI/minimap passes inside
          * a 1366x768 or 1600x768 wide frame) overwriting p->screen_w or thrashing game_fbo!
-         * Platform::windowSize (0x00991834) is the authoritative frame dimension synced once
-         * per frame in ww3_hooks_pre_render(). */
-        int32_t auth_w = (p && p->cpu.mem) ? (int32_t)mem_rd32(p->cpu.mem, 0x00991834u) : 0;
-        int32_t auth_h = (p && p->cpu.mem) ? (int32_t)mem_rd32(p->cpu.mem, 0x00991838u) : 0;
+         * Platform::windowSize (0x009c6fb0/b4 in WW3) is the authoritative frame dimension
+         * synced once per frame in ww3_hooks_pre_render(). */
+        int32_t auth_w = (p && p->cpu.mem) ? (int32_t)mem_rd32(p->cpu.mem, 0x009c6fb0u) : 0;
+        int32_t auth_h = (p && p->cpu.mem) ? (int32_t)mem_rd32(p->cpu.mem, 0x009c6fb4u) : 0;
         int target_w = (auth_w >= 640 && auth_w <= 2048) ? (int)auth_w : (int)w;
         int target_h = (auth_h >= 480 && auth_h <= 2048) ? (int)auth_h : (int)h;
         if ((int)w >= target_w && (int)h >= target_h) {

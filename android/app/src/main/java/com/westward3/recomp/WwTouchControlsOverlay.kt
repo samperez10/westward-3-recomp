@@ -17,6 +17,7 @@ import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import androidx.core.view.ViewCompat
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -86,13 +87,14 @@ class WwTouchControlsOverlay(
     private var canRotateBuilding = false
     private var rightRailVertical = false
     private val cameraZone: NativeCompassZoneView
-    private val rightGrid: LinearLayout
+    private val rightGrid: ActionGridContainer
     private val topRow: LinearLayout
     private val botRow: LinearLayout
     private val btnHero: NativeActionButton
     private val btnRotate: NativeActionButton
     private val btnShift: NativeToggleButton
     private val btnOrder: NativeToggleButton
+    private val rightHitPadPx: Int
 
     private fun dp(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
@@ -111,10 +113,12 @@ class WwTouchControlsOverlay(
             LayoutParams(dpInt(168f), dpInt(200f), Gravity.START or Gravity.BOTTOM)
         )
 
-        rightGrid = LinearLayout(context).apply {
+        rightHitPadPx = dpInt(10f)
+        rightGrid = ActionGridContainer(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             isMotionEventSplittingEnabled = true
+            setPadding(rightHitPadPx, rightHitPadPx, rightHitPadPx, rightHitPadPx)
             clipChildren = false
             clipToPadding = false
         }
@@ -179,6 +183,7 @@ class WwTouchControlsOverlay(
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = gap })
         rightGrid.addView(botRow)
+        rightGrid.setActionButtons(listOf(btnHero, btnRotate, btnShift, btnOrder))
 
         addView(
             rightGrid,
@@ -253,6 +258,41 @@ class WwTouchControlsOverlay(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         applyAlignedLayout(w, h)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        updateSystemGestureExclusion()
+    }
+
+    /**
+     * Exclude the right-edge action button grid (ORDER/SHIFT/HERO/ROT) and left-edge compass
+     * from Android 10+ edge-swipe Back gestures so pressing near the bezel never gets eaten
+     * or delayed by the OS gesture recognizer. Respects Android's 200dp per-edge cap.
+     */
+    private fun updateSystemGestureExclusion() {
+        if (width <= 0 || height <= 0) return
+        val maxEdgeH = dpInt(196f)
+        val rects = ArrayList<Rect>(2)
+
+        if (rightGrid.width > 0 && rightGrid.height > 0) {
+            val pad = dpInt(8f)
+            val rb = (rightGrid.bottom + pad).coerceAtMost(height)
+            val rt = maxOf(rightGrid.top - pad, rb - maxEdgeH).coerceAtLeast(0)
+            val rl = (rightGrid.left - pad).coerceAtLeast(0)
+            rects.add(Rect(rl, rt, width, rb))
+        }
+
+        if (cameraZone.width > 0 && cameraZone.height > 0) {
+            val cb = cameraZone.bottom.coerceAtMost(height)
+            val ct = maxOf(cameraZone.top, cb - maxEdgeH).coerceAtLeast(0)
+            val cr = cameraZone.right.coerceAtMost(width)
+            if (cr > 0 && cb > ct) {
+                rects.add(Rect(0, ct, cr, cb))
+            }
+        }
+
+        ViewCompat.setSystemGestureExclusionRects(this, rects)
     }
 
     private fun rebuildRightRail(verticalRail: Boolean, btnSizePx: Int, gapPx: Int) {
@@ -338,16 +378,17 @@ class WwTouchControlsOverlay(
             )
 
             val gapPx = dpInt(8f)
-            val btnSizePx = min(dp(58f), (sideMarginPx - dp(18f)) * 0.5f).toInt().coerceAtLeast(dpInt(48f))
+            val btnSizePx = min(dp(68f), (sideMarginPx - dp(16f)) * 0.5f).toInt().coerceAtLeast(dpInt(54f))
             rebuildRightRail(verticalRail = false, btnSizePx = btnSizePx, gapPx = gapPx)
 
             val railW = btnSizePx * 2 + gapPx
-            rightLp.marginEnd = ((sideMarginPx - railW) * 0.5f).toInt().coerceAtLeast(dpInt(4f))
-            rightLp.bottomMargin = dpInt(16f)
+            val visEnd = ((sideMarginPx - railW) * 0.5f).toInt().coerceAtLeast(dpInt(6f))
+            rightLp.marginEnd = (visEnd - rightHitPadPx).coerceAtLeast(0)
+            rightLp.bottomMargin = (dpInt(14f) - rightHitPadPx).coerceAtLeast(0)
             btnIdleAlpha = 0.98f
         } else if (wideBar) {
             // Wide 16:9: Fitted docked Minimap-ring Compass cleanly inside left black bar (zero map overlap!)
-            val compassDiam = min(dp(82f), sideMarginPx - dp(8f)).coerceAtLeast(dp(58f))
+            val compassDiam = min(dp(86f), sideMarginPx - dp(6f)).coerceAtLeast(dp(60f))
             zoneLp.width = maxOf(sideMarginPx.toInt(), (compassDiam + dp(20f)).toInt())
             zoneLp.height = (vh * 0.64f).toInt().coerceAtLeast(dpInt(180f))
             zoneLp.marginStart = 0
@@ -361,22 +402,23 @@ class WwTouchControlsOverlay(
             )
 
             // 1x4 vertical rail 100% inside right black bar, height-clamped cleanly below top tabs!
-            val gapPx = dpInt(5f)
-            val botMargin = dpInt(14f)
-            val maxStackH = (vh - topTabsClearance - botMargin).coerceAtLeast(dp(160f))
+            val gapPx = dpInt(6f)
+            val botMargin = dpInt(12f)
+            val maxStackH = (vh - topTabsClearance - botMargin).coerceAtLeast(dp(196f))
             val maxBtnByH = ((maxStackH - gapPx * 3) / 4f).toInt()
-            val maxBtnByW = (sideMarginPx - dp(8f)).toInt()
-            val btnSizePx = minOf(dpInt(50f), maxBtnByW, maxBtnByH).coerceAtLeast(dpInt(38f))
+            val maxBtnByW = (sideMarginPx - dp(6f)).toInt()
+            val btnSizePx = minOf(dpInt(58f), maxBtnByW, maxBtnByH).coerceAtLeast(dpInt(46f))
             rebuildRightRail(verticalRail = true, btnSizePx = btnSizePx, gapPx = gapPx)
 
-            rightLp.marginEnd = ((sideMarginPx - btnSizePx) * 0.5f).toInt().coerceAtLeast(dpInt(4f))
-            rightLp.bottomMargin = botMargin
+            val visEnd = ((sideMarginPx - btnSizePx) * 0.5f).toInt().coerceAtLeast(dpInt(4f))
+            rightLp.marginEnd = (visEnd - rightHitPadPx).coerceAtLeast(0)
+            rightLp.bottomMargin = (botMargin - rightHitPadPx).coerceAtLeast(0)
             btnIdleAlpha = 0.96f
         } else {
             // Full Wide edge-to-edge:
             //  - Left: Floating on-demand Compass medallion safely above Minimap (blooms under thumb!)
-            //  - Right: Compact 2x2 grid (~98dp tall!) cleanly above Hero Barrel Portrait — never
-            //           collides with top HUD bar or right-edge Quick Menu / Back tabs!
+            //  - Right: Ergonomic 2x2 grid cleanly above Hero Barrel Portrait — pulled slightly
+            //           inward from bezel and excluded from Android back-edge gesture!
             val compassRadius = dp(46f)
             val aboveMinimap = (vh * 0.31f).toInt().coerceAtLeast(dpInt(110f))
             zoneLp.width = (compassRadius * 2f + dp(30f)).toInt()
@@ -391,16 +433,16 @@ class WwTouchControlsOverlay(
                 dockBottomInsetPx = dp(42f)
             )
 
-            val gapPx = dpInt(6f)
-            val abovePortrait = (vh * 0.27f).toInt().coerceAtLeast(dpInt(96f))
-            val availH = (vh - topTabsClearance - abovePortrait).coerceAtLeast(dp(86f))
+            val gapPx = dpInt(7f)
+            val abovePortrait = (vh * 0.26f).toInt().coerceAtLeast(dpInt(94f))
+            val availH = (vh - topTabsClearance - abovePortrait).coerceAtLeast(dp(100f))
             val maxBtnByH = ((availH - gapPx) / 2f).toInt()
-            val btnSizePx = minOf(dpInt(46f), maxBtnByH).coerceAtLeast(dpInt(38f))
+            val btnSizePx = minOf(dpInt(54f), maxBtnByH).coerceAtLeast(dpInt(46f))
             rebuildRightRail(verticalRail = false, btnSizePx = btnSizePx, gapPx = gapPx)
 
-            rightLp.marginEnd = dpInt(10f)
-            rightLp.bottomMargin = abovePortrait
-            btnIdleAlpha = 0.88f
+            rightLp.marginEnd = (dpInt(14f) - rightHitPadPx).coerceAtLeast(0)
+            rightLp.bottomMargin = (abovePortrait - rightHitPadPx).coerceAtLeast(0)
+            btnIdleAlpha = 0.90f
         }
 
         cameraZone.layoutParams = zoneLp
@@ -418,6 +460,84 @@ class WwTouchControlsOverlay(
     }
 
     private enum class IconKind { HERO, ROTATE, SHIFT, ORDER, PLACE, CANCEL }
+
+    /**
+     * Action button grid container with a 10dp touch halo: any tap or long-press that lands
+     * slightly outside a button edge (or in the gap between buttons) is transparently routed
+     * to the nearest enabled action button so angled thumb presses never drop!
+     */
+    private class ActionGridContainer(context: Context) : LinearLayout(context) {
+        private var buttons: List<View> = emptyList()
+        private var forwardedTarget: View? = null
+        private var forwardOffsetX = 0f
+        private var forwardOffsetY = 0f
+        private val childRect = Rect()
+
+        fun setActionButtons(list: List<View>) {
+            buttons = list
+        }
+
+        private fun findNearestButton(x: Float, y: Float): Pair<View, Rect>? {
+            var bestView: View? = null
+            var bestRect: Rect? = null
+            var bestDist = Float.MAX_VALUE
+            for (v in buttons) {
+                if (v.visibility != View.VISIBLE || !v.isEnabled || v.width <= 0 || v.height <= 0) continue
+                childRect.set(0, 0, v.width, v.height)
+                try {
+                    offsetDescendantRectToMyCoords(v, childRect)
+                } catch (_: IllegalArgumentException) {
+                    continue
+                }
+                val dx = when {
+                    x < childRect.left -> childRect.left - x
+                    x > childRect.right -> x - childRect.right
+                    else -> 0f
+                }
+                val dy = when {
+                    y < childRect.top -> childRect.top - y
+                    y > childRect.bottom -> y - childRect.bottom
+                    else -> 0f
+                }
+                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (dist < bestDist) {
+                    bestDist = dist
+                    bestView = v
+                    bestRect = Rect(childRect)
+                }
+            }
+            return if (bestView != null && bestRect != null) Pair(bestView, bestRect) else null
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val found = findNearestButton(ev.x, ev.y) ?: return false
+                    forwardedTarget = found.first
+                    forwardOffsetX = -found.second.left.toFloat()
+                    forwardOffsetY = -found.second.top.toFloat()
+                    val copy = MotionEvent.obtain(ev)
+                    copy.offsetLocation(forwardOffsetX, forwardOffsetY)
+                    val handled = found.first.onTouchEvent(copy)
+                    copy.recycle()
+                    if (!handled) forwardedTarget = null
+                    return handled
+                }
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val target = forwardedTarget ?: return false
+                    val copy = MotionEvent.obtain(ev)
+                    copy.offsetLocation(forwardOffsetX, forwardOffsetY)
+                    val handled = target.onTouchEvent(copy)
+                    copy.recycle()
+                    if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        forwardedTarget = null
+                    }
+                    return handled
+                }
+            }
+            return super.onTouchEvent(ev)
+        }
+    }
 
     /**
      * Native Westward III Minimap-Frame Compass Pad:
@@ -770,12 +890,21 @@ class WwTouchControlsOverlay(
         private var downMs = 0L
 
         private val longPressRunnable = Runnable {
-            if (longPressLockMode && pressing && ctxIcon == null && canLock()) {
+            if (longPressLockMode && pressing && ctxIcon == null) {
                 longPressFired = true
-                locked = true
-                armed = false
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                onModeChanged(false, true)
+                if (canLock()) {
+                    locked = true
+                    armed = false
+                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    onModeChanged(false, true)
+                } else {
+                    // No settler currently selected: fall back cleanly to arming one-shot ORDER
+                    // so a long press never silently disappears!
+                    locked = false
+                    armed = true
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    onModeChanged(true, false)
+                }
                 refreshAlpha()
                 invalidate()
             }
@@ -924,10 +1053,11 @@ class WwTouchControlsOverlay(
                         pressing = true
                         longPressFired = false
                         wasLockedOnDown = locked
+                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         animatePressScale(true)
                         removeCallbacks(longPressRunnable)
                         if (!locked) {
-                            postDelayed(longPressRunnable, 380L)
+                            postDelayed(longPressRunnable, 300L)
                         }
                         refreshAlpha()
                         invalidate()
@@ -935,7 +1065,7 @@ class WwTouchControlsOverlay(
                     }
                     MotionEvent.ACTION_MOVE -> {
                         if (pressing && !longPressFired) {
-                            val slop = 24f * d
+                            val slop = 36f * d
                             if (ev.x < -slop || ev.x > width + slop || ev.y < -slop || ev.y > height + slop) {
                                 removeCallbacks(longPressRunnable)
                             }
@@ -944,8 +1074,7 @@ class WwTouchControlsOverlay(
                     }
                     MotionEvent.ACTION_UP -> {
                         removeCallbacks(longPressRunnable)
-                        val dt = ev.eventTime - downMs
-                        val slop = 24f * d
+                        val slop = 36f * d
                         val inside = ev.x in -slop..(width + slop) && ev.y in -slop..(height + slop)
                         pressing = false
                         animatePressScale(false)
@@ -954,7 +1083,7 @@ class WwTouchControlsOverlay(
                                 locked = false
                                 armed = false
                                 onModeChanged(false, false)
-                            } else if (dt < 380L && inside) {
+                            } else if (inside) {
                                 armed = !armed
                                 onModeChanged(armed, false)
                             }
@@ -992,7 +1121,7 @@ class WwTouchControlsOverlay(
                     val dt = ev.eventTime - downMs
                     held = false
                     animatePressScale(false)
-                    if (dt < 260L) {
+                    if (dt < 340L) {
                         armed = !armed
                     }
                     onModeChanged(armed, false)
@@ -1141,12 +1270,12 @@ class WwTouchControlsOverlay(
                 }
                 MotionEvent.ACTION_UP -> {
                     val dt = ev.eventTime - downMs
-                    val slop = 16f * d
+                    val slop = 28f * d
                     val inside = ev.x in -slop..(width + slop) && ev.y in -slop..(height + slop)
                     pressed = false
                     refreshAlpha()
                     animatePressScale(false)
-                    if (dt < 650L && inside) onQuickTap()
+                    if (dt < 800L && inside) onQuickTap()
                     invalidate()
                     return true
                 }

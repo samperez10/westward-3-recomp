@@ -148,5 +148,12 @@ else()
                              --save "${CMAKE_BINARY_DIR}/test_saves_click"
                              --click-new
                              --frames 3000)
+
+        add_test(NAME ww3_widescreen_toggle
+            COMMAND ww3_host --assets "${WW_ASSETS}" ${_WW_FL_ARGS}
+                             --image "${WW_GEN_DIR}/exe/image.bin"
+                             --save "${CMAKE_BINARY_DIR}/test_saves_wide"
+                             --wide 1366
+                             --frames 3000)
     endif()
 endif()

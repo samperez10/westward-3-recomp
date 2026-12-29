@@ -118,6 +118,9 @@ typedef struct {
     bool click_new_game;
     bool check_sandbox;
     bool clean_exit;
+    int wide_test_w;
+    int last_fb_w;
+    int last_fb_h;
 
     int stage;
     uint64_t stage_frame;
@@ -131,6 +134,8 @@ typedef struct {
     bool saw_sandbox_gui;
     bool saw_in_game;
     bool saw_exit_dialog;
+    bool saw_wide_fb;
+    bool saw_classic_restore;
 } HostCtx;
 
 static void inject_click(WWProcess* p, int x, int y) {
@@ -293,6 +298,34 @@ static void step_automation(HostCtx* hc, uint64_t f) {
     } else if (hc->stage == 10 && f >= hc->stage_frame + 25) {
         ww_set_camera_pad_vec(p, 0, 0);
         request_snap(hc, "gameplay_panned");
+        if (hc->wide_test_w > 1024) {
+            fprintf(stderr, "[host] f=%llu toggling Hor+ widescreen -> %dx768\n",
+                    (unsigned long long)f, hc->wide_test_w);
+            atomic_store(&p->wide_game_w, hc->wide_test_w);
+            hc->stage = 20; hc->stage_frame = f;
+        } else {
+            hc->stage = 11; hc->stage_frame = f;
+        }
+    } else if (hc->stage == 20 && f >= hc->stage_frame + 15) {
+        fprintf(stderr, "[host] f=%llu widescreen active? fb=%dx%d screen=%dx%d\n",
+                (unsigned long long)f, hc->last_fb_w, hc->last_fb_h, p->screen_w, p->screen_h);
+        if (hc->last_fb_w == hc->wide_test_w && hc->last_fb_h == 768) {
+            hc->saw_wide_fb = true;
+        }
+        request_snap(hc, "gameplay_wide");
+        hc->stage = 21; hc->stage_frame = f;
+    } else if (hc->stage == 21 && f >= hc->stage_frame + 8) {
+        fprintf(stderr, "[host] f=%llu toggling back to Classic 4:3 -> 1024x768\n",
+                (unsigned long long)f);
+        atomic_store(&p->wide_game_w, 0);
+        hc->stage = 22; hc->stage_frame = f;
+    } else if (hc->stage == 22 && f >= hc->stage_frame + 15) {
+        fprintf(stderr, "[host] f=%llu Classic 4:3 restored? fb=%dx%d screen=%dx%d\n",
+                (unsigned long long)f, hc->last_fb_w, hc->last_fb_h, p->screen_w, p->screen_h);
+        if (hc->last_fb_w == 1024 && hc->last_fb_h == 768) {
+            hc->saw_classic_restore = true;
+        }
+        request_snap(hc, "gameplay_classic");
         hc->stage = 11; hc->stage_frame = f;
     } else if (hc->stage == 11 && f >= hc->stage_frame + 10) {
         p->max_frames = (uint32_t)(f + 5);
@@ -311,6 +344,8 @@ static bool host_want_frame_readback(void* user, uint64_t f) {
 
 static void on_host_present(void* user, const uint32_t* rgba, int w, int h) {
     HostCtx* hc = (HostCtx*)user;
+    hc->last_fb_w = w;
+    hc->last_fb_h = h;
     uint64_t now = host_mono_us();
     uint64_t f = hc->proc->frame_count;
     if (hc->t_first_frame_us == 0) hc->t_first_frame_us = now;
@@ -353,6 +388,7 @@ int main(int argc, char** argv) {
     uint32_t max_frames = 120;
     uint32_t dump_every = 0;
     bool click_new = false, check_sandbox = false, clean_exit = false;
+    int wide_test_w = 0;
     bool no_readback = false;
     bool trace_imports = false, trace_gl = false, trace_al = false, trace_vfs = false;
 
@@ -365,6 +401,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--dump-every") && i + 1 < argc) dump_every = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) max_frames = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--click-new")) click_new = true;
+        else if (!strcmp(argv[i], "--wide") && i + 1 < argc) { wide_test_w = atoi(argv[++i]); click_new = true; }
         else if (!strcmp(argv[i], "--sandbox")) check_sandbox = true;
         else if (!strcmp(argv[i], "--clean-exit")) clean_exit = true;
         else if (!strcmp(argv[i], "--no-readback")) no_readback = true;
@@ -427,6 +464,7 @@ int main(int argc, char** argv) {
     hc.click_new_game = click_new;
     hc.check_sandbox = check_sandbox;
     hc.clean_exit = clean_exit;
+    hc.wide_test_w = wide_test_w;
     proc->on_present = on_host_present;
     proc->want_readback = host_want_frame_readback;
     proc->cb_user = &hc;
@@ -445,17 +483,20 @@ int main(int argc, char** argv) {
         ? ((double)(hc.t_last_frame_us - hc.t_first_frame_us) / 1000.0) / (double)(proc->frame_count - 1)
         : 0.0;
     fprintf(stderr, "[host] Exit rc=%d exited=%d frames=%llu nonblack=%llu crc=0x%08x total=%.1fms avg_frame=%.2fms (%.1f FPS) "
-                    "menu=%d ime=%d sandbox=%d in_game=%d exit_dlg=%d err='%s'\n",
+                    "menu=%d ime=%d sandbox=%d in_game=%d wide=%d restore=%d exit_dlg=%d err='%s'\n",
             rc, (int)proc->exited, (unsigned long long)proc->frame_count, (unsigned long long)hc.nonblack_frames,
             hc.last_crc, total_ms, render_ms, render_ms > 0.01 ? (1000.0 / render_ms) : 0.0,
             (int)hc.saw_main_menu, (int)hc.saw_ime_visible, (int)hc.saw_sandbox_gui,
-            (int)hc.saw_in_game, (int)hc.saw_exit_dialog, proc->last_error);
+            (int)hc.saw_in_game, (int)hc.saw_wide_fb, (int)hc.saw_classic_restore,
+            (int)hc.saw_exit_dialog, proc->last_error);
 
     bool pass = (rc == 0 && proc->last_error[0] == '\0');
     if (clean_exit) {
         pass = pass && proc->exited && hc.saw_main_menu && hc.saw_exit_dialog && proc->frame_count < max_frames;
     } else if (check_sandbox) {
         pass = pass && hc.saw_main_menu && hc.saw_sandbox_gui;
+    } else if (wide_test_w > 1024) {
+        pass = pass && hc.saw_main_menu && hc.saw_in_game && hc.saw_wide_fb && hc.saw_classic_restore;
     } else if (click_new) {
         pass = pass && hc.saw_main_menu && hc.saw_in_game;
     } else {

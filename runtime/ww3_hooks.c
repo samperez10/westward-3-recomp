@@ -153,16 +153,16 @@ static bool is_nonmodal_hud_overlay(const char* name) {
 
 static bool g_cam_pad_active = false;
 static uint64_t g_cam_step_frame = (uint64_t)-1;
-static int32_t g_active_wide_w = 0;
-static bool g_was_in_play_gui = false;
-static float g_play_base_fov_deg = 45.0f;
+static float g_base_play_fov_rad = 0.0f;
+static uint32_t g_wide_play_va = 0u;
+static int32_t g_wide_applied_w = 0;
 
 void ww3_hooks_reset(void) {
     g_cam_pad_active = false;
     g_cam_step_frame = (uint64_t)-1;
-    g_active_wide_w = 0;
-    g_was_in_play_gui = false;
-    g_play_base_fov_deg = 45.0f;
+    g_base_play_fov_rad = 0.0f;
+    g_wide_play_va = 0u;
+    g_wide_applied_w = 0;
 }
 
 static void ww3_set_window_size_and_scales(WWProcess* p, uint8_t* mem, int32_t w, int32_t h) {
@@ -262,57 +262,77 @@ static void read_text_edit_buffer(WWProcess* p, uint32_t ctrl_va, char* out, siz
     out[j] = '\0';
 }
 
+/* Dynamically switch between crisp 4:3 (1024x768) in all menus and true Hor+ widescreen
+ * (e.g. 1366x768) while PlayGui is the active root screen, with zero stretching and zero
+ * texture reloads. Runs right before GuiEffectCanvas::renderFrame (0x005dc2d0) so
+ * GuiCanvas::checkBounds (0x0059ddf0) resizes PlayGui + PlayHUD on the very same frame! */
 static void ww3_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
-    int req_w = atomic_load(&p->wide_game_w);
-    if (req_w <= 1024 && g_active_wide_w == 0) return;
-
     uint8_t* mem = p->cpu.mem;
-    if (!va_readable(p, canvas_va + 0x84u, 4u) || !va_readable(p, WW3_VA_WINDOW_W, 8u)) return;
-
-    int32_t count = (int32_t)mem_rd32(mem, canvas_va + 0x38u);
-    uint32_t list_va = mem_rd32(mem, canvas_va + 0x40u);
-    uint32_t root_va = (count >= 1 && count <= 32 && va_readable(p, list_va, 4u))
-        ? mem_rd32(mem, list_va) : 0u;
-    char root_name[64] = "";
-    if (root_va) read_sim_name(p, root_va, root_name, sizeof(root_name));
-
-    bool is_play = (strcmp(root_name, "PlayGui") == 0);
-    int32_t target_w = (is_play && req_w > 1024) ? req_w : 1024;
-    if (target_w > 2400) target_w = 2400;
+    int target_w = atomic_load(&p->wide_game_w);
+    if (target_w < 1024) target_w = 1024;
+    if (target_w > 1600) target_w = 1600;
     target_w &= ~1;
 
-    int32_t cur_win_w = (int32_t)mem_rd32(mem, WW3_VA_WINDOW_W);
-    int32_t cur_win_h = (int32_t)mem_rd32(mem, WW3_VA_WINDOW_H);
-    if (cur_win_h <= 0) cur_win_h = 768;
+    if (!va_readable(p, canvas_va + 0x44u, 4u) || !va_readable(p, WW3_VA_WINDOW_W, 8u)) return;
 
-    if (cur_win_w != target_w || g_active_wide_w != (target_w > 1024 ? target_w : 0) || is_play != g_was_in_play_gui) {
-        ww3_set_window_size_and_scales(p, mem, target_w, cur_win_h);
-        mem_wr32(mem, canvas_va + 0x80u, (uint32_t)target_w);
-        mem_wr32(mem, canvas_va + 0x84u, (uint32_t)cur_win_h);
-        if (root_va && va_readable(p, root_va + 0x84u, 4u)) {
-            mem_wr32(mem, root_va + 0x80u, (uint32_t)target_w);
-            mem_wr32(mem, root_va + 0x84u, (uint32_t)cur_win_h);
+    bool on_play_root = false;
+    uint32_t root_va = 0u;
+    int32_t count = (int32_t)mem_rd32(mem, canvas_va + 0x38u);
+    uint32_t list_va = mem_rd32(mem, canvas_va + 0x40u);
+    if (count >= 1 && count <= 32 && va_readable(p, list_va, 4u)) {
+        root_va = mem_rd32(mem, list_va);
+        char rname[64] = "";
+        if (read_sim_name(p, root_va, rname, sizeof(rname)) && strcmp(rname, "PlayGui") == 0) {
+            on_play_root = true;
         }
-        g_active_wide_w = (target_w > 1024) ? target_w : 0;
-        g_was_in_play_gui = is_play;
     }
 
-    if (is_play && root_va && va_readable(p, root_va + 0x1f4u, 4u)) {
-        if (target_w > 1024) {
-            float cur_force = mem_rd_f32(mem, root_va + 0x1dcu);
-            if (cur_force <= 0.01f) {
-                float last_rad = mem_rd_f32(mem, root_va + 0x1f0u);
-                if (last_rad > 0.2f && last_rad < 2.2f) {
-                    g_play_base_fov_deg = last_rad * (180.0f / 3.14159265f);
-                }
+    int32_t desired_w = (on_play_root && target_w > 1024) ? target_w : 1024;
+    int32_t cur_win_w = (int32_t)mem_rd32(mem, WW3_VA_WINDOW_W);
+    int32_t cur_win_h = (int32_t)mem_rd32(mem, WW3_VA_WINDOW_H);
+
+    // Only activate once Torque has initialized its normal 1024x768 window
+    if (cur_win_h < 480) return;
+
+    if (on_play_root && desired_w > 1024 && va_readable(p, root_va, 0x1f8u)) {
+        if (g_wide_play_va != root_va) {
+            g_wide_play_va = root_va;
+            g_base_play_fov_rad = 0.0f;
+        }
+        float cur_force_fov = mem_rd_f32(mem, root_va + 0x1dcu);
+        float last_fov_rad  = mem_rd_f32(mem, root_va + 0x1f0u);
+        // Capture base 4:3 FOV on first PlayGui frame before writing mForceFOV
+        if (g_base_play_fov_rad <= 0.05f && cur_force_fov == 0.0f &&
+            last_fov_rad > 0.1f && last_fov_rad < 2.8f) {
+            g_base_play_fov_rad = last_fov_rad;
+        }
+        float base_rad = g_base_play_fov_rad;
+        if (base_rad > 0.1f) {
+            if (cur_win_w != desired_w || g_wide_applied_w != desired_w) {
+                ww3_set_window_size_and_scales(p, mem, desired_w, cur_win_h);
+                g_wide_applied_w = desired_w;
             }
-            float base_rad = g_play_base_fov_deg * (3.14159265f / 180.0f);
-            float ratio = ((float)target_w / (float)cur_win_h) / (4.0f / 3.0f);
-            float wide_deg = 2.0f * atanf(tanf(base_rad * 0.5f) * ratio) * (180.0f / 3.14159265f);
-            if (wide_deg > 100.0f) wide_deg = 100.0f;
-            mem_wr_f32(mem, root_va + 0x1dcu, wide_deg);
-        } else {
+            p->screen_w = desired_w;
+            p->screen_h = cur_win_h;
+            double ratio = ((double)desired_w / (double)cur_win_h) / (4.0 / 3.0);
+            double wide_rad = 2.0 * atan(tan((double)base_rad * 0.5) * ratio);
+            float wide_deg = (float)(wide_rad * (180.0 / 3.14159265358979323846));
+            if (wide_deg > 10.0f && wide_deg < 135.0f) {
+                mem_wr_f32(mem, root_va + 0x1dcu, wide_deg);
+            }
+        }
+    } else {
+        // Non-PlayGui screen (or Classic 4:3 selected): keep crisp unstretched 1024x768
+        if (on_play_root && va_readable(p, root_va, 0x1e0u) && g_wide_applied_w > 1024) {
             mem_wr_f32(mem, root_va + 0x1dcu, 0.0f);
+        }
+        if (g_wide_applied_w > 1024 || cur_win_w != 1024) {
+            if (cur_win_w > 1024 && desired_w == 1024) {
+                ww3_set_window_size_and_scales(p, mem, 1024, 768);
+                p->screen_w = 1024;
+                p->screen_h = 768;
+            }
+            g_wide_applied_w = 1024;
         }
     }
 }
@@ -321,8 +341,13 @@ void ww3_hooks_pre_render(WWProcess* p) {
     if (!p || !p->cpu.mem) return;
     if (!va_readable(p, WW3_VA_CANVAS_PTR, 4u)) return;
     uint32_t canvas_va = mem_rd32(p->cpu.mem, WW3_VA_CANVAS_PTR);
-    if (!canvas_va || !va_readable(p, canvas_va + 0x44u, 4u)) return;
+    if (!canvas_va || !va_readable(p, canvas_va, 0x104u)) return;
     ww3_hooks_sync_widescreen(p, canvas_va);
+    if (p->touch_mode && !p->hw_mouse_active) {
+        mem_wr8(p->cpu.mem, canvas_va + 0xfdu, 0u);
+    } else if (p->hw_mouse_active) {
+        mem_wr8(p->cpu.mem, canvas_va + 0xfdu, 1u);
+    }
 }
 
 static bool query_has_selection(WWProcess* p) {

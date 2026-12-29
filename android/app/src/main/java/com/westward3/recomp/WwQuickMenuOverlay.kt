@@ -135,12 +135,12 @@ class WwQuickMenuOverlay(
             topMargin = dp(68)
         })
 
-        // Authentic `menupanel.png` carved wooden frame with saddle-leather interior & square nails
+        // Authentic `menupanel.jpg` carved wooden frame with gold-veined stone header
         drawerView = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = WwHudArtCache.MenuPanelDrawable(density, capDp = 16f)
+            setPadding(dp(14), dp(9), dp(14), dp(14))
+            background = WwHudArtCache.MenuPanelDrawable(density, capDp = 14f)
             elevation = dp(10).toFloat()
             setOnTouchListener { _, _ -> true }
         }
@@ -153,7 +153,7 @@ class WwQuickMenuOverlay(
             letterSpacing = 0.14f
             setShadowLayer(2f * density, 0f, 1.2f * density, Color.parseColor("#DD1B0A03"))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(7))
+            setPadding(0, dp(1), 0, dp(13))
         }
         drawerView.addView(header)
 
@@ -200,7 +200,7 @@ class WwQuickMenuOverlay(
         drawerView.addView(btnFps)
         drawerView.addView(btnHelp)
 
-        addView(drawerView, LayoutParams(dp(224), LayoutParams.WRAP_CONTENT).apply {
+        addView(drawerView, LayoutParams(dp(256), LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.END or Gravity.TOP
             topMargin = dp(10)
             marginEnd = dp(36)
@@ -213,10 +213,13 @@ class WwQuickMenuOverlay(
         return TextView(context).apply {
             text = label
             setTextColor(WwUiTokens.inkDark)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f)
             typeface = WwHudArtCache.serifBold
+            maxLines = 1
+            isSingleLine = true
             gravity = Gravity.CENTER
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            // Asymmetric padding matches mainmenubtn1.png (24px left wood tip, 64px right iron clasp+pin)
+            setPadding(dp(18), dp(8), dp(58), dp(8))
             background = WwHudArtCache.PlankButtonDrawable(density)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,

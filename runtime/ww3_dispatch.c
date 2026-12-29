@@ -67,9 +67,15 @@ void recomp_dispatch_external(CpuContext* ctx, uint32_t va) {
     recomp_unimplemented(ctx, va, "unresolved indirect call target");
 }
 
+static inline bool is_canvas_render_frame(uint32_t va) {
+    // Verified WW3: GuiEffectCanvas::renderFrame (0x005dc2d0, vtable 0x007fe574+0x180)
+    // and base GuiCanvas::renderFrame (0x0059def0, vtable 0x007f26ec+0x180)
+    return va == 0x005dc2d0u || va == 0x0059def0u;
+}
+
 void recomp_dispatch(CpuContext* ctx, uint32_t va) {
     g_ww3_last_va = va;
-    if (__builtin_expect(va == 0x0059def0u, 0)) { // verified WW3 GuiCanvas::renderFrame
+    if (__builtin_expect(is_canvas_render_frame(va), 0)) {
         ww3_hooks_pre_render((WWProcess*)ctx);
     }
     if (__builtin_expect(va - WW3_EXE_IMAGE_BASE < WW3_EXE_IMAGE_SIZE, 1)) {
@@ -80,12 +86,12 @@ void recomp_dispatch(CpuContext* ctx, uint32_t va) {
 }
 
 /* Fast-path inline-cached indirect call resolver:
- *  - Static .text functions (except hooked GuiCanvas::renderFrame 0x0059def0) are cached
+ *  - Static .text functions (except hooked GuiEffectCanvas/GuiCanvas::renderFrame) are cached
  *    into the callsite's monomorphic PIC slot for 2-cycle dispatch on subsequent C++ vtable calls.
  *  - Dynamic thunks (GL/AL/Win32) bypass ww3_exe_resolve completely via O(1) array lookup. */
 void recomp_dispatch_ic(CpuContext* ctx, uint32_t va, uint32_t* ic_va, void (**ic_fn)(CpuContext*)) {
     g_ww3_last_va = va;
-    if (__builtin_expect(va == 0x0059def0u, 0)) {
+    if (__builtin_expect(is_canvas_render_frame(va), 0)) {
         ww3_hooks_pre_render((WWProcess*)ctx);
         ww3_exe_dispatch(ctx, va);
         return;

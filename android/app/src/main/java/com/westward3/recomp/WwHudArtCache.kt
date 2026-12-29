@@ -257,9 +257,11 @@ internal object WwHudArtCache {
             rect.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
             val bmp = menuPanel
             if (bmp != null) {
-                // menupanel.png is 759x576 with ~46px carved wooden frame + corner nails
-                val cap = capDp * density
-                drawNineSlice(canvas, bmp, rect, 46, 46, 46, 46, cap, cap, cap, cap)
+                // menupanel.jpg is 786x593: ~26px carved side rails, ~92px gold-veined stone
+                // top header + wood rail, and ~30px bottom wood rail with corner brackets.
+                val sideCap = capDp * density
+                val topCap = (36f * density).coerceAtMost(rect.height() * 0.30f)
+                drawNineSlice(canvas, bmp, rect, 26, 92, 26, 30, sideCap, topCap, sideCap, sideCap)
             } else {
                 val r = 10f * density
                 canvas.drawRoundRect(rect, r, r, fallbackBg)
@@ -302,9 +304,11 @@ internal object WwHudArtCache {
             rect.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
             val bmp = if (pressed) (plankBtnFocus ?: plankBtnIdle) else plankBtnIdle
             if (bmp != null) {
-                // mainmenubutton.png is 201x55 with ~32px leather strap ends
-                val endW = (rect.height() * (32f / 55f)).coerceAtMost(rect.width() * 0.25f)
-                drawNineSlice(canvas, bmp, rect, 32, 8, 32, 8, endW, 4f * density, endW, 4f * density)
+                // mainmenubtn1.png is 215x51 (asymmetric): 24px tapered left wood tip,
+                // 127px flat wood body, and 64px right silver iron clasp + horizontal pin.
+                val leftW = (rect.height() * (24f / 51f)).coerceAtMost(rect.width() * 0.20f)
+                val rightW = (rect.height() * (64f / 51f)).coerceAtMost(rect.width() * 0.34f)
+                drawNineSlice(canvas, bmp, rect, 24, 8, 64, 8, leftW, 4f * density, rightW, 4f * density)
             } else {
                 drawMenuButtonPlaque(
                     canvas,
