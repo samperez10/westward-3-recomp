@@ -287,8 +287,62 @@ def main() -> int:
         flush=True,
     )
 
-    # Start clean with zero unverified WW2 overrides; WW3-specific verified HLEs are added only after inspection.
-    ww3_hle_bodies: dict[int, str] = {}
+    # Verified SEH-safe native HLE wrappers for Westward III (disassembly-verified in Westward_III_unpacked.exe):
+    ww3_hle_bodies: dict[int, str] = {
+        0x00714285: (  # __RTDynamicCast: SEH-safe universal RTTI cast (1,764 call sites)
+            "    uint32_t inptr = mem_rd32(ctx->mem, ctx->esp + 4u);\n"
+            "    if (!inptr || !ww3_rtti_inptr_valid(ctx, inptr)) {\n"
+            "        ctx->eax = 0u;\n"
+            "        (void)pop32(ctx); return;\n"
+            "    }\n"
+            "    uint32_t vf_delta = mem_rd32(ctx->mem, ctx->esp + 8u);\n"
+            "    uint32_t src_type = mem_rd32(ctx->mem, ctx->esp + 12u);\n"
+            "    uint32_t dst_type = mem_rd32(ctx->mem, ctx->esp + 16u);\n"
+            "    uint32_t is_ref   = mem_rd32(ctx->mem, ctx->esp + 20u);\n"
+            "    uint32_t saved_esi = ctx->esi, saved_edi = ctx->edi, saved_ebx = ctx->ebx;\n"
+            "    ctx->esi = inptr;\n"
+            "    ctx->ecx = inptr;\n"
+            "    push32(ctx, 0x007142abu); sub_713f85(ctx);\n"
+            "    ctx->edi = ctx->eax;\n"
+            "    ctx->eax = mem_rd32(ctx->mem, ctx->esi);\n"
+            "    ctx->eax = mem_rd32(ctx->mem, ctx->eax - 4u);\n"
+            "    ctx->esi = ctx->esi - vf_delta - ctx->edi;\n"
+            "    ctx->ecx = mem_rd32(ctx->mem, ctx->eax + 0x10u);\n"
+            "    ctx->ecx = mem_rd32(ctx->mem, ctx->ecx + 4u);\n"
+            "    push32(ctx, dst_type);\n"
+            "    if ((ctx->ecx & 1u) == 0u) {\n"
+            "        push32(ctx, src_type);\n"
+            "        push32(ctx, 0x007142cdu); sub_713f9b(ctx);\n"
+            "        ctx->esp += 8u;\n"
+            "    } else {\n"
+            "        push32(ctx, ctx->esi);\n"
+            "        push32(ctx, src_type);\n"
+            "        push32(ctx, ctx->edi);\n"
+            "        if ((ctx->ecx & 2u) == 0u) {\n"
+            "            push32(ctx, 0x007142e0u); sub_71402f(ctx);\n"
+            "        } else {\n"
+            "            push32(ctx, 0x007142e7u); sub_714131(ctx);\n"
+            "        }\n"
+            "        ctx->esp += 16u;\n"
+            "    }\n"
+            "    if (ctx->eax != 0u) {\n"
+            "        ctx->eax += 8u;\n"
+            "        push32(ctx, ctx->edi);\n"
+            "        push32(ctx, 0x007142f7u); sub_714010(ctx);\n"
+            "        ctx->esp += 4u;\n"
+            "        ctx->eax += ctx->edi;\n"
+            "    } else if (is_ref != 0u) {\n"
+            "        ww3_rtti_bad_cast(ctx);\n"
+            "    }\n"
+            "    ctx->esi = saved_esi; ctx->edi = saved_edi; ctx->ebx = saved_ebx;\n"
+            "    (void)pop32(ctx); return;"
+        ),
+        0x0072B189: (  # CRT SEH pointer-readability probe (__stdcall 1 arg, ret 4)
+            "    uint32_t ptr = mem_rd32(ctx->mem, ctx->esp + 4u);\n"
+            "    ctx->eax = ww3_seh_probe_read32(ctx, ptr);\n"
+            "    (void)pop32(ctx); ctx->esp += 4u; return;"
+        ),
+    }
 
     before = snapshot(args.out / "exe")
     try:

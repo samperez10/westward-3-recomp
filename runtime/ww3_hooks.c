@@ -1,0 +1,401 @@
+/* Westward III: Gold Rush Torque Game Engine runtime hooks & introspection.
+ *
+ * Every guest VA and struct offset below was verified directly against
+ * work/Westward_III_unpacked.exe (SHA-256 f480ee819e1045aee292ea370f36dbd54722cdfa7bbf0ca99ded3e5fbfdae468):
+ *   - 0x00928cc0 : GuiCanvas* Canvas (0x0059e640)
+ *   - 0x0059def0 : GuiCanvas::renderFrame (vtable 0x007f26ec + 0x180)
+ *   - Canvas+0x38: int32_t mObjectList.size()
+ *   - Canvas+0x40: SimObject** mObjectList.address()
+ *   - Canvas+0xa8: GuiControl* mFirstResponder (0x0059d8c8 / 0x0059f6c6)
+ *   - Canvas+0xfd: uint8_t mShowCursor (0x0059e1f0)
+ *   - Obj+0x04   : SimGroup* mGroup / parent control
+ *   - Obj+0x08   : const char* SimObject::mObjectName
+ *   - 0x007f7c4c : GuiTextEditCtrl vtable (Edit+0x4e8 count, +0x4f0 UTF16* array)
+ *   - 0x007d327c : SLTextEditControl@SLG vtable
+ *   - 0x00921ec0 : float MoveManager::mForwardAction ($mvForwardAction)
+ *   - 0x00921ec4 : float MoveManager::mBackwardAction ($mvBackwardAction)
+ *   - 0x00921ed0 : float MoveManager::mLeftAction ($mvLeftAction)
+ *   - 0x00921ed4 : float MoveManager::mRightAction ($mvRightAction)
+ *   - 0x0089dd20 : float gTextScaleX/Y (0x0061bc73 / 0x0061bc8d)
+ *   - 0x0089dd28 : float gIconScaleX/Y (0x0061bc9b / 0x0061bca7)
+ *   - 0x0089dd30 : float gTextBaseW/H (0x0061cabe / 0x0061cacd)
+ *   - 0x0089dd38 : float gIconBaseW/H (0x0061cb0e / 0x0061cb1d)
+ *   - 0x009c6fb0 : Point2I Platform::windowSize (w, h) (0x0061bc52 / 0x0061bc57)
+ *   - Play+0x1dc : float PlayGui::mForceFOV in degrees (0x005a2808)
+ *   - Play+0x1f0 : float PlayGui::mLastCameraQuery.fov in radians
+ */
+#include "ww3_host.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define WW3_VA_CANVAS_PTR         0x00928cc0u
+#define WW3_VA_GUITEXTEDIT_VTABLE 0x007f7c4cu
+#define WW3_VA_SLTEXTEDIT_VTABLE  0x007d327cu
+#define WW3_VA_MV_FORWARD         0x00921ec0u
+#define WW3_VA_MV_BACKWARD        0x00921ec4u
+#define WW3_VA_MV_LEFT            0x00921ed0u
+#define WW3_VA_MV_RIGHT           0x00921ed4u
+#define WW3_VA_TEXT_SCALE_X       0x0089dd20u
+#define WW3_VA_TEXT_SCALE_Y       0x0089dd24u
+#define WW3_VA_ICON_SCALE_X       0x0089dd28u
+#define WW3_VA_ICON_SCALE_Y       0x0089dd2cu
+#define WW3_VA_TEXT_BASE_W        0x0089dd30u
+#define WW3_VA_TEXT_BASE_H        0x0089dd34u
+#define WW3_VA_ICON_BASE_W        0x0089dd38u
+#define WW3_VA_ICON_BASE_H        0x0089dd3cu
+#define WW3_VA_WINDOW_W           0x009c6fb0u
+#define WW3_VA_WINDOW_H           0x009c6fb4u
+
+bool ww3_hooks_va_readable(const WWProcess* p, uint32_t va, uint32_t sz) {
+    if (!p || !p->cpu.mem || va == 0u || va + sz < va) return false;
+    if (va >= 0x00400000u && va + sz <= 0x01017000u) return true;
+    if (va >= WW_TEB_VA && va + sz <= WW_TEB_VA + 0x10000u) return true;
+    uint32_t heap_hi = (p->heap_next > WW_HEAP_START && p->heap_next <= WW_HEAP_LIMIT)
+        ? p->heap_next : WW_HEAP_START;
+    if (va >= WW_HEAP_START && va + sz <= heap_hi) return true;
+    if (va >= WW_STACK_BASE && va + sz <= WW_STACK_TOP) return true;
+    return false;
+}
+
+bool ww3_guest_va_readable_ctx(const CpuContext* ctx, uint32_t va, uint32_t sz) {
+    return ww3_hooks_va_readable((const WWProcess*)ctx, va, sz);
+}
+
+static unsigned g_rtti_bad_inptr_logs = 0;
+
+bool ww3_rtti_inptr_valid(CpuContext* ctx, uint32_t inptr) {
+    const WWProcess* p = (const WWProcess*)ctx;
+    if (!p || !ctx->mem || !inptr) return false;
+    if (!ww3_hooks_va_readable(p, inptr, 4u)) goto bad_ptr;
+    uint32_t vtable = mem_rd32(ctx->mem, inptr);
+    if ((vtable & 3u) != 0u || vtable < 0x007b6004u || vtable > 0x0088d000u) goto bad_vt;
+    uint32_t col = mem_rd32(ctx->mem, vtable - 4u);
+    if ((col & 3u) != 0u || col < 0x007b6000u || col > 0x0088cfe0u) goto bad_vt;
+    if (mem_rd32(ctx->mem, col + 0u) != 0u) goto bad_vt;
+    uint32_t offset = mem_rd32(ctx->mem, col + 4u);
+    uint32_t cd_off = mem_rd32(ctx->mem, col + 8u);
+    uint32_t td     = mem_rd32(ctx->mem, col + 12u);
+    uint32_t chd    = mem_rd32(ctx->mem, col + 16u);
+    if (offset >= 0x10000u || cd_off >= 0x10000u) goto bad_vt;
+    if (td < 0x0088d000u || td > 0x00fcb000u) goto bad_vt;
+    if ((chd & 3u) != 0u || chd < 0x007b6000u || chd > 0x0088d000u) goto bad_vt;
+    if (cd_off != 0u && (inptr < cd_off || !ww3_hooks_va_readable(p, inptr - cd_off, 4u))) goto bad_vt;
+    return true;
+bad_vt:
+    if (g_rtti_bad_inptr_logs < 8u) {
+        g_rtti_bad_inptr_logs++;
+        uint32_t ret_va = ww3_hooks_va_readable(p, ctx->esp, 4u) ? mem_rd32(ctx->mem, ctx->esp) : 0u;
+        fprintf(stderr, "[WW3 RTTI] Guarded bad dynamic_cast inptr=0x%08x *inptr=0x%08x caller=0x%08x\n",
+                inptr, vtable, ret_va);
+    }
+    return false;
+bad_ptr:
+    if (g_rtti_bad_inptr_logs < 8u) {
+        g_rtti_bad_inptr_logs++;
+        uint32_t ret_va = ww3_hooks_va_readable(p, ctx->esp, 4u) ? mem_rd32(ctx->mem, ctx->esp) : 0u;
+        fprintf(stderr, "[WW3 RTTI] Guarded unreadable dynamic_cast inptr=0x%08x caller=0x%08x\n",
+                inptr, ret_va);
+    }
+    return false;
+}
+
+void ww3_rtti_bad_cast(CpuContext* ctx) {
+    recomp_unimplemented(ctx, g_ww3_last_va, "Guest dynamic_cast<T&> failed (std::bad_cast)");
+}
+
+uint32_t ww3_seh_probe_read32(CpuContext* ctx, uint32_t va) {
+    const WWProcess* p = (const WWProcess*)ctx;
+    if (!ww3_hooks_va_readable(p, va, 4u)) return 0u;
+    return 1u;
+}
+
+static inline bool va_readable(const WWProcess* p, uint32_t va, uint32_t sz) {
+    return ww3_hooks_va_readable(p, va, sz);
+}
+
+static bool read_sim_name(WWProcess* p, uint32_t obj_va, char* out, size_t cap) {
+    out[0] = '\0';
+    if (!va_readable(p, obj_va + 8u, 4u)) return false;
+    uint32_t name_va = mem_rd32(p->cpu.mem, obj_va + 8u);
+    if (!va_readable(p, name_va, 1u)) return false;
+    size_t i = 0;
+    while (i + 1 < cap && va_readable(p, name_va + (uint32_t)i, 1u)) {
+        uint8_t b = mem_rd8(p->cpu.mem, name_va + (uint32_t)i);
+        if (b == 0) break;
+        if (b < 0x20 || b > 0x7e) { out[0] = '\0'; return false; }
+        out[i++] = (char)b;
+    }
+    out[i] = '\0';
+    return i > 0;
+}
+
+static bool is_text_edit_ctrl(WWProcess* p, uint32_t ctrl_va) {
+    if (!va_readable(p, ctrl_va, 4u)) return false;
+    uint32_t vtbl = mem_rd32(p->cpu.mem, ctrl_va);
+    return (vtbl == WW3_VA_GUITEXTEDIT_VTABLE || vtbl == WW3_VA_SLTEXTEDIT_VTABLE);
+}
+
+static bool is_nonmodal_hud_overlay(const char* name) {
+    if (!name || !name[0]) return false;
+    return strcmp(name, "PlayGui") == 0 ||
+           strcmp(name, "ToolTip") == 0 ||
+           strcmp(name, "TooltipGui") == 0 ||
+           strcmp(name, "QuestLogHud") == 0 ||
+           strcmp(name, "HudQuestGui") == 0 ||
+           strstr(name, "Tooltip") != NULL ||
+           strstr(name, "Hud") != NULL ||
+           strstr(name, "HUD") != NULL;
+}
+
+static bool g_cam_pad_active = false;
+static uint64_t g_cam_step_frame = (uint64_t)-1;
+static int32_t g_active_wide_w = 0;
+static bool g_was_in_play_gui = false;
+static float g_play_base_fov_deg = 45.0f;
+
+void ww3_hooks_reset(void) {
+    g_cam_pad_active = false;
+    g_cam_step_frame = (uint64_t)-1;
+    g_active_wide_w = 0;
+    g_was_in_play_gui = false;
+    g_play_base_fov_deg = 45.0f;
+}
+
+static void ww3_set_window_size_and_scales(WWProcess* p, uint8_t* mem, int32_t w, int32_t h) {
+    mem_wr32(mem, WW3_VA_WINDOW_W, (uint32_t)w);
+    mem_wr32(mem, WW3_VA_WINDOW_H, (uint32_t)h);
+    float tbw = mem_rd_f32(mem, WW3_VA_TEXT_BASE_W);
+    float tbh = mem_rd_f32(mem, WW3_VA_TEXT_BASE_H);
+    float ibw = mem_rd_f32(mem, WW3_VA_ICON_BASE_W);
+    float ibh = mem_rd_f32(mem, WW3_VA_ICON_BASE_H);
+    if (tbw < 100.0f) tbw = 800.0f;
+    if (tbh < 100.0f) tbh = 600.0f;
+    if (ibw < 100.0f) ibw = 1024.0f;
+    if (ibh < 100.0f) ibh = 768.0f;
+    mem_wr_f32(mem, WW3_VA_TEXT_SCALE_X, (float)w / tbw);
+    mem_wr_f32(mem, WW3_VA_TEXT_SCALE_Y, (float)h / tbh);
+    mem_wr_f32(mem, WW3_VA_ICON_SCALE_X, (float)w / ibw);
+    mem_wr_f32(mem, WW3_VA_ICON_SCALE_Y, (float)h / ibh);
+    p->screen_w = w;
+    p->screen_h = h;
+}
+
+void ww3_hooks_apply_camera_pad(WWProcess* p) {
+    if (!p || !p->cpu.mem) return;
+    if (!va_readable(p, WW3_VA_MV_FORWARD, 24u)) return;
+
+    int dx = atomic_load(&p->cam_pad_dx);
+    int dy = atomic_load(&p->cam_pad_dy);
+    if (dx == 0 && dy == 0) {
+        if (g_cam_pad_active) {
+            mem_wr_f32(p->cpu.mem, WW3_VA_MV_FORWARD,  0.0f);
+            mem_wr_f32(p->cpu.mem, WW3_VA_MV_BACKWARD, 0.0f);
+            mem_wr_f32(p->cpu.mem, WW3_VA_MV_LEFT,     0.0f);
+            mem_wr_f32(p->cpu.mem, WW3_VA_MV_RIGHT,    0.0f);
+            g_cam_pad_active = false;
+        }
+        return;
+    }
+
+    if (!p->in_gameplay_gui) {
+        if (g_cam_pad_active) {
+            mem_wr_f32(p->cpu.mem, WW3_VA_MV_FORWARD,  0.0f);
+            mem_wr_f32(p->cpu.mem, WW3_VA_MV_BACKWARD, 0.0f);
+            mem_wr_f32(p->cpu.mem, WW3_VA_MV_LEFT,     0.0f);
+            mem_wr_f32(p->cpu.mem, WW3_VA_MV_RIGHT,    0.0f);
+            g_cam_pad_active = false;
+        }
+        return;
+    }
+
+    int pct = atomic_load(&p->cam_speed_pct);
+    if (pct <= 0) pct = 45;
+    float gain = (float)pct / 100.0f;
+    float fx = ((float)dx / 1000.0f) * gain;
+    float fy = ((float)dy / 1000.0f) * gain;
+    if (fx > 1.0f) fx = 1.0f; else if (fx < -1.0f) fx = -1.0f;
+    if (fy > 1.0f) fy = 1.0f; else if (fy < -1.0f) fy = -1.0f;
+
+    // Torque MoveManager: Forward (+Y North), Backward (-Y South), Right (+X East), Left (-X West)
+    mem_wr_f32(p->cpu.mem, WW3_VA_MV_FORWARD,  fy < 0.0f ? -fy : 0.0f);
+    mem_wr_f32(p->cpu.mem, WW3_VA_MV_BACKWARD, fy > 0.0f ?  fy : 0.0f);
+    mem_wr_f32(p->cpu.mem, WW3_VA_MV_LEFT,     fx < 0.0f ? -fx : 0.0f);
+    mem_wr_f32(p->cpu.mem, WW3_VA_MV_RIGHT,    fx > 0.0f ?  fx : 0.0f);
+    g_cam_pad_active = true;
+}
+
+static void compute_ctrl_global_rect(WWProcess* p, uint32_t ctrl_va, uint32_t canvas_va,
+                                     int32_t* ox, int32_t* oy, int32_t* ow, int32_t* oh) {
+    int32_t gx = 0, gy = 0;
+    *ow = va_readable(p, ctrl_va + 0x80u, 4u) ? (int32_t)mem_rd32(p->cpu.mem, ctrl_va + 0x80u) : 200;
+    *oh = va_readable(p, ctrl_va + 0x84u, 4u) ? (int32_t)mem_rd32(p->cpu.mem, ctrl_va + 0x84u) : 28;
+    uint32_t cur = ctrl_va;
+    for (int depth = 0; depth < 16 && cur && cur != canvas_va; depth++) {
+        if (!va_readable(p, cur + 0x7cu, 4u)) break;
+        gx += (int32_t)mem_rd32(p->cpu.mem, cur + 0x78u);
+        gy += (int32_t)mem_rd32(p->cpu.mem, cur + 0x7cu);
+        if (!va_readable(p, cur + 0x04u, 4u)) break;
+        uint32_t parent = mem_rd32(p->cpu.mem, cur + 0x04u);
+        if (parent == cur) break;
+        cur = parent;
+    }
+    *ox = gx;
+    *oy = gy;
+}
+
+static void read_text_edit_buffer(WWProcess* p, uint32_t ctrl_va, char* out, size_t cap) {
+    out[0] = '\0';
+    if (!va_readable(p, ctrl_va + 0x4f0u, 4u)) return;
+    uint32_t cnt = mem_rd32(p->cpu.mem, ctrl_va + 0x4e8u);
+    uint32_t arr = mem_rd32(p->cpu.mem, ctrl_va + 0x4f0u);
+    if (cnt == 0u || cnt > 256u || !va_readable(p, arr, cnt * 2u)) return;
+    size_t j = 0;
+    for (uint32_t i = 0; i < cnt && j + 1 < cap; i++) {
+        uint16_t ch = mem_rd16(p->cpu.mem, arr + i * 2u);
+        if (ch == 0u) break;
+        out[j++] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : '?';
+    }
+    out[j] = '\0';
+}
+
+static void ww3_hooks_sync_widescreen(WWProcess* p, uint32_t canvas_va) {
+    int req_w = atomic_load(&p->wide_game_w);
+    if (req_w <= 1024 && g_active_wide_w == 0) return;
+
+    uint8_t* mem = p->cpu.mem;
+    if (!va_readable(p, canvas_va + 0x84u, 4u) || !va_readable(p, WW3_VA_WINDOW_W, 8u)) return;
+
+    int32_t count = (int32_t)mem_rd32(mem, canvas_va + 0x38u);
+    uint32_t list_va = mem_rd32(mem, canvas_va + 0x40u);
+    uint32_t root_va = (count >= 1 && count <= 32 && va_readable(p, list_va, 4u))
+        ? mem_rd32(mem, list_va) : 0u;
+    char root_name[64] = "";
+    if (root_va) read_sim_name(p, root_va, root_name, sizeof(root_name));
+
+    bool is_play = (strcmp(root_name, "PlayGui") == 0);
+    int32_t target_w = (is_play && req_w > 1024) ? req_w : 1024;
+    if (target_w > 2400) target_w = 2400;
+    target_w &= ~1;
+
+    int32_t cur_win_w = (int32_t)mem_rd32(mem, WW3_VA_WINDOW_W);
+    int32_t cur_win_h = (int32_t)mem_rd32(mem, WW3_VA_WINDOW_H);
+    if (cur_win_h <= 0) cur_win_h = 768;
+
+    if (cur_win_w != target_w || g_active_wide_w != (target_w > 1024 ? target_w : 0) || is_play != g_was_in_play_gui) {
+        ww3_set_window_size_and_scales(p, mem, target_w, cur_win_h);
+        mem_wr32(mem, canvas_va + 0x80u, (uint32_t)target_w);
+        mem_wr32(mem, canvas_va + 0x84u, (uint32_t)cur_win_h);
+        if (root_va && va_readable(p, root_va + 0x84u, 4u)) {
+            mem_wr32(mem, root_va + 0x80u, (uint32_t)target_w);
+            mem_wr32(mem, root_va + 0x84u, (uint32_t)cur_win_h);
+        }
+        g_active_wide_w = (target_w > 1024) ? target_w : 0;
+        g_was_in_play_gui = is_play;
+    }
+
+    if (is_play && root_va && va_readable(p, root_va + 0x1f4u, 4u)) {
+        if (target_w > 1024) {
+            float cur_force = mem_rd_f32(mem, root_va + 0x1dcu);
+            if (cur_force <= 0.01f) {
+                float last_rad = mem_rd_f32(mem, root_va + 0x1f0u);
+                if (last_rad > 0.2f && last_rad < 2.2f) {
+                    g_play_base_fov_deg = last_rad * (180.0f / 3.14159265f);
+                }
+            }
+            float base_rad = g_play_base_fov_deg * (3.14159265f / 180.0f);
+            float ratio = ((float)target_w / (float)cur_win_h) / (4.0f / 3.0f);
+            float wide_deg = 2.0f * atanf(tanf(base_rad * 0.5f) * ratio) * (180.0f / 3.14159265f);
+            if (wide_deg > 100.0f) wide_deg = 100.0f;
+            mem_wr_f32(mem, root_va + 0x1dcu, wide_deg);
+        } else {
+            mem_wr_f32(mem, root_va + 0x1dcu, 0.0f);
+        }
+    }
+}
+
+void ww3_hooks_pre_render(WWProcess* p) {
+    if (!p || !p->cpu.mem) return;
+    if (!va_readable(p, WW3_VA_CANVAS_PTR, 4u)) return;
+    uint32_t canvas_va = mem_rd32(p->cpu.mem, WW3_VA_CANVAS_PTR);
+    if (!canvas_va || !va_readable(p, canvas_va + 0x44u, 4u)) return;
+    ww3_hooks_sync_widescreen(p, canvas_va);
+}
+
+void ww3_hooks_tick(WWProcess* p) {
+    if (!p || !p->cpu.mem) return;
+    if (!va_readable(p, WW3_VA_CANVAS_PTR, 4u)) return;
+    uint32_t canvas_va = mem_rd32(p->cpu.mem, WW3_VA_CANVAS_PTR);
+    if (!canvas_va || !va_readable(p, canvas_va + 0xb0u, 4u)) return;
+
+    int32_t count = (int32_t)mem_rd32(p->cpu.mem, canvas_va + 0x38u);
+    uint32_t list_va = mem_rd32(p->cpu.mem, canvas_va + 0x40u);
+    p->canvas_layers = count;
+
+    char root_name[64] = "";
+    char top_name[64] = "";
+    bool has_modal = false;
+
+    if (count >= 1 && count <= 32 && va_readable(p, list_va, (uint32_t)count * 4u)) {
+        uint32_t root_va = mem_rd32(p->cpu.mem, list_va);
+        read_sim_name(p, root_va, root_name, sizeof(root_name));
+        uint32_t top_va = mem_rd32(p->cpu.mem, list_va + (uint32_t)(count - 1) * 4u);
+        read_sim_name(p, top_va, top_name, sizeof(top_name));
+
+        for (int32_t i = 1; i < count; i++) {
+            uint32_t layer_va = mem_rd32(p->cpu.mem, list_va + (uint32_t)i * 4u);
+            char lname[64] = "";
+            read_sim_name(p, layer_va, lname, sizeof(lname));
+            if (!is_nonmodal_hud_overlay(lname)) {
+                has_modal = true;
+            }
+        }
+    }
+
+    snprintf(p->root_gui_name, sizeof(p->root_gui_name), "%s", root_name);
+    snprintf(p->top_gui_name, sizeof(p->top_gui_name), "%s", top_name);
+
+    // Hide software cursor on pure touch devices; keep visible when hardware mouse is used
+    if (p->touch_mode && !p->hw_mouse_active && va_readable(p, canvas_va + 0xfdu, 1u)) {
+        mem_wr8(p->cpu.mem, canvas_va + 0xfdu, 0u);
+        p->cursor_visible = false;
+    }
+
+    bool in_play = (strcmp(root_name, "PlayGui") == 0) && !has_modal;
+    p->in_gameplay_gui = in_play;
+    if (in_play) {
+        p->last_gameplay_frame = p->frame_count;
+    } else {
+        p->last_menu_frame = p->frame_count;
+    }
+
+    // Auto-trigger soft keyboard ONLY when GuiTextEditCtrl / SLTextEditControl has focus
+    uint32_t responder = mem_rd32(p->cpu.mem, canvas_va + 0xa8u);
+    if (responder && is_text_edit_ctrl(p, responder)) {
+        p->ime_visible = true;
+        p->ime_box_va = responder;
+        compute_ctrl_global_rect(p, responder, canvas_va, &p->ime_x, &p->ime_y, &p->ime_w, &p->ime_h);
+        read_text_edit_buffer(p, responder, p->ime_text, sizeof(p->ime_text));
+    } else {
+        p->ime_visible = false;
+        p->ime_box_va = 0u;
+        p->ime_text[0] = '\0';
+    }
+
+    ww3_hooks_apply_camera_pad(p);
+}
+
+uint32_t ww_get_ui_state(WWProcess* p) {
+    if (!p) return 0u;
+    uint32_t flags = 0u;
+    if (p->ime_visible) flags |= WW_STATE_IME_VISIBLE;
+    if (p->ime_numeric) flags |= WW_STATE_IME_NUMERIC;
+    if (p->exited || atomic_load(&p->quit_requested)) flags |= WW_STATE_QUIT;
+    if (p->in_gameplay_gui) flags |= WW_STATE_IN_GAME;
+    if (p->first_nonblack_presented) flags |= WW_STATE_FIRST_FRAME;
+    if (p->placing_building) flags |= WW_STATE_PLACING_BLDG;
+    if (p->can_rotate_building) flags |= WW_STATE_CAN_ROTATE_BLDG;
+    if (p->has_selection) flags |= WW_STATE_HAS_SELECTION;
+    return flags;
+}
