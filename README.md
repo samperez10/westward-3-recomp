@@ -8,7 +8,7 @@ Native **Android ARM64** port of **Westward III: Gold Rush** (2008, Sandlot Game
 
 ## Project Status
 
-- **Status:** **Playable — Initial Release (`v1.0.0`)**
+- **Status:** **Playable (`v1.0.2`)**
 - **What's Working:** Full campaign & towns, hero selection (*Polly Hatchet*, *Amos Cutter*, *Shawnee Longfeather*), saving/loading, all 3 official free Sandbox maps, 3D graphics (Classic 4:3, Wide 16:9, Full Wide), music & 3D audio, touch controls, floating soft keyboard, and experimental USB/Bluetooth mouse & keyboard forwarding.
 - **Found a Bug?** Please [open an issue](https://github.com/samperez10/westward-3-recomp/issues/new) with your **device model**, **Android version**, **steps to reproduce**, and any trace from the built-in **Crash Report** dialog (if shown).
 

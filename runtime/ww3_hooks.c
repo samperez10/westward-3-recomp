@@ -113,6 +113,159 @@ uint32_t ww3_seh_probe_read32(CpuContext* ctx, uint32_t va) {
     return 1u;
 }
 
+/* ---- SEH-safe SimObject notification & DataBlock teardown helpers ----
+ * Sandlot wrapped SimObject::processDeleteNotifies (0x004f8030) in MSVC /EHa
+ * try { ... } catch (...) {} (handler 0x004f80ab -> 0x004f80b8) because freed
+ * mission objects left dangling in datablock mNotifyList fault on Exit Game ->
+ * deleteDataBlocks(). These helpers preserve exact Torque semantics without
+ * relying on Win32 async SEH. Every VA verified in work/Westward_III_unpacked.exe:
+ *   - 0x008d3918 : Notify* mNotifyFreeList (0x004f7f4a / 0x004f80cf)
+ *   - 0x008d4230 : SimGroup* gDataBlockGroup (0x004fc2c0 / 0x004fd01f)
+ *   - 0x008d391c : uint32_t gNextDataBlockId (0x004f9e12)
+ *   - 0x00896138 : uint32_t gDataBlockState  (0x004f9e1c) */
+#define WW3_VA_NOTIFY_FREELIST  0x008d3918u
+#define WW3_VA_DATABLOCK_GROUP  0x008d4230u
+#define WW3_VA_DATABLOCK_NEXTID 0x008d391cu
+#define WW3_VA_DATABLOCK_STATE  0x00896138u
+
+void ww3_sim_free_notify(CpuContext* ctx, uint32_t node_va) {
+    if (!ctx || !ctx->mem || !node_va) return;
+    if (!ww3_guest_va_readable_ctx(ctx, node_va, 12u)) return;
+    if (!ww3_guest_va_readable_ctx(ctx, WW3_VA_NOTIFY_FREELIST, 4u)) return;
+    mem_wr32(ctx->mem, node_va + 0u, 3u); // Notify::Invalid
+    uint32_t head = mem_rd32(ctx->mem, WW3_VA_NOTIFY_FREELIST);
+    mem_wr32(ctx->mem, node_va + 8u, head);
+    mem_wr32(ctx->mem, WW3_VA_NOTIFY_FREELIST, node_va);
+}
+
+static uint32_t sim_unlink_notify_safe(CpuContext* ctx, uint32_t obj_va,
+                                       uint32_t match_ptr, uint32_t match_type) {
+    if (!ctx || !ctx->mem || !ww3_guest_va_readable_ctx(ctx, obj_va, 0x20u)) return 0u;
+    uint32_t link_va = obj_va + 0x1cu;
+    for (uint32_t step = 0u; step < 65536u; step++) {
+        uint32_t node = mem_rd32(ctx->mem, link_va);
+        if (!node || !ww3_guest_va_readable_ctx(ctx, node, 12u)) return 0u;
+        uint32_t next = mem_rd32(ctx->mem, node + 8u);
+        if (mem_rd32(ctx->mem, node + 4u) == match_ptr &&
+            mem_rd32(ctx->mem, node + 0u) == match_type) {
+            mem_wr32(ctx->mem, link_va, next);
+            return node;
+        }
+        if (next == node) return 0u;
+        link_va = node + 8u;
+    }
+    return 0u;
+}
+
+void ww3_sim_process_delete_notifies(CpuContext* ctx, void (*dispatch_fn)(CpuContext*, uint32_t)) {
+    if (!ctx || !ctx->mem) return;
+    uint32_t saved_ebx = ctx->ebx, saved_ebp = ctx->ebp, saved_esi = ctx->esi, saved_edi = ctx->edi;
+    uint32_t self = ctx->ecx;
+    if (self && ww3_guest_va_readable_ctx(ctx, self, 0x20u)) {
+        for (uint32_t step = 0u; step < 65536u; step++) {
+            uint32_t n = mem_rd32(ctx->mem, self + 0x1cu);
+            if (!n) break;
+            if (!ww3_guest_va_readable_ctx(ctx, n, 12u)) {
+                mem_wr32(ctx->mem, self + 0x1cu, 0u);
+                break;
+            }
+            uint32_t next   = mem_rd32(ctx->mem, n + 8u);
+            uint32_t ntype  = mem_rd32(ctx->mem, n + 0u);
+            uint32_t target = mem_rd32(ctx->mem, n + 4u);
+            mem_wr32(ctx->mem, self + 0x1cu, next);
+            if (ntype == 1u) {
+                if (target && ww3_rtti_inptr_valid(ctx, target) &&
+                    ww3_guest_va_readable_ctx(ctx, target, 0x20u)) {
+                    uint32_t back = sim_unlink_notify_safe(ctx, target, self, 0u);
+                    if (ww3_rtti_inptr_valid(ctx, target)) {
+                        uint32_t vt = mem_rd32(ctx->mem, target);
+                        uint32_t fn = ww3_guest_va_readable_ctx(ctx, vt + 0x34u, 4u)
+                            ? mem_rd32(ctx->mem, vt + 0x34u) : 0u;
+                        if (fn >= 0x00401000u && fn < 0x007b6000u && dispatch_fn) {
+                            push32(ctx, self);
+                            ctx->ecx = target;
+                            push32(ctx, 0x004f8096u);
+                            dispatch_fn(ctx, fn);
+                        }
+                    }
+                    if (back) ww3_sim_free_notify(ctx, back);
+                }
+            } else {
+                if (target && ww3_guest_va_readable_ctx(ctx, target, 4u)) {
+                    mem_wr32(ctx->mem, target, 0u);
+                }
+            }
+            ww3_sim_free_notify(ctx, n);
+        }
+    }
+    ctx->ebx = saved_ebx; ctx->ebp = saved_ebp; ctx->esi = saved_esi; ctx->edi = saved_edi;
+}
+
+void ww3_sim_clear_all_notifications(CpuContext* ctx) {
+    if (!ctx || !ctx->mem) return;
+    uint32_t saved_ebx = ctx->ebx, saved_esi = ctx->esi, saved_edi = ctx->edi, saved_ecx = ctx->ecx;
+    uint32_t self = ctx->ecx;
+    if (self && ww3_guest_va_readable_ctx(ctx, self, 0x20u)) {
+        uint32_t link_va = self + 0x1cu;
+        for (uint32_t step = 0u; step < 65536u; step++) {
+            uint32_t n = mem_rd32(ctx->mem, link_va);
+            if (!n) break;
+            if (!ww3_guest_va_readable_ctx(ctx, n, 12u)) {
+                mem_wr32(ctx->mem, link_va, 0u);
+                break;
+            }
+            if (mem_rd32(ctx->mem, n + 0u) == 0u) {
+                uint32_t next   = mem_rd32(ctx->mem, n + 8u);
+                uint32_t target = mem_rd32(ctx->mem, n + 4u);
+                mem_wr32(ctx->mem, link_va, next);
+                uint32_t back = 0u;
+                if (target && ww3_rtti_inptr_valid(ctx, target) &&
+                    ww3_guest_va_readable_ctx(ctx, target, 0x20u)) {
+                    back = sim_unlink_notify_safe(ctx, target, self, 1u);
+                }
+                ww3_sim_free_notify(ctx, n);
+                if (back) ww3_sim_free_notify(ctx, back);
+            } else {
+                link_va = n + 8u;
+            }
+        }
+    }
+    ctx->ebx = saved_ebx; ctx->esi = saved_esi; ctx->edi = saved_edi; ctx->ecx = saved_ecx;
+}
+
+void ww3_sim_delete_datablocks(CpuContext* ctx, void (*delete_obj_fn)(CpuContext*)) {
+    if (!ctx || !ctx->mem) return;
+    uint32_t saved_ebx = ctx->ebx, saved_ebp = ctx->ebp, saved_esi = ctx->esi, saved_edi = ctx->edi;
+    uint32_t grp = ww3_guest_va_readable_ctx(ctx, WW3_VA_DATABLOCK_GROUP, 4u)
+        ? mem_rd32(ctx->mem, WW3_VA_DATABLOCK_GROUP) : 0u;
+    if (grp && ww3_guest_va_readable_ctx(ctx, grp, 0x44u)) {
+        for (uint32_t step = 0u; step < 65536u; step++) {
+            uint32_t cnt = mem_rd32(ctx->mem, grp + 0x38u);
+            uint32_t arr = mem_rd32(ctx->mem, grp + 0x40u);
+            if (cnt == 0u || cnt > 65536u || !arr ||
+                !ww3_guest_va_readable_ctx(ctx, arr + (cnt - 1u) * 4u, 4u)) {
+                break;
+            }
+            uint32_t obj = mem_rd32(ctx->mem, arr + (cnt - 1u) * 4u);
+            if (obj && ww3_rtti_inptr_valid(ctx, obj) && delete_obj_fn) {
+                ctx->ecx = obj;
+                push32(ctx, 0x004f9e0cu);
+                delete_obj_fn(ctx);
+            }
+            if (mem_rd32(ctx->mem, grp + 0x38u) >= cnt) {
+                mem_wr32(ctx->mem, grp + 0x38u, cnt - 1u);
+            }
+        }
+    }
+    if (ww3_guest_va_readable_ctx(ctx, WW3_VA_DATABLOCK_NEXTID, 4u)) {
+        mem_wr32(ctx->mem, WW3_VA_DATABLOCK_NEXTID, 0u);
+    }
+    if (ww3_guest_va_readable_ctx(ctx, WW3_VA_DATABLOCK_STATE, 4u)) {
+        mem_wr32(ctx->mem, WW3_VA_DATABLOCK_STATE, 3u);
+    }
+    ctx->ebx = saved_ebx; ctx->ebp = saved_ebp; ctx->esi = saved_esi; ctx->edi = saved_edi;
+}
+
 static inline bool va_readable(const WWProcess* p, uint32_t va, uint32_t sz) {
     return ww3_hooks_va_readable(p, va, sz);
 }

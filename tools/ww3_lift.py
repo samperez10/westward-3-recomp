@@ -342,6 +342,22 @@ def main() -> int:
             "    ctx->eax = ww3_seh_probe_read32(ctx, ptr);\n"
             "    (void)pop32(ctx); ctx->esp += 4u; return;"
         ),
+        0x004F7F40: (  # SimObject::freeNotify (NULL-safe cdecl notify recycler)
+            "    ww3_sim_free_notify(ctx, mem_rd32(ctx->mem, ctx->esp + 4u));\n"
+            "    (void)pop32(ctx); return;"
+        ),
+        0x004F8030: (  # SimObject::processDeleteNotifies (SEH-safe mirror of MSVC /EHa try/catch)
+            "    ww3_sim_process_delete_notifies(ctx, recomp_dispatch);\n"
+            "    (void)pop32(ctx); return;"
+        ),
+        0x004F8100: (  # SimObject::clearAllNotifications (guards dangling targets & NULL back-links)
+            "    ww3_sim_clear_all_notifications(ctx);\n"
+            "    (void)pop32(ctx); return;"
+        ),
+        0x004F9DF0: (  # deleteDataBlocks (tail-pop loop immune to cascading deletions)
+            "    ww3_sim_delete_datablocks(ctx, sub_4fc320);\n"
+            "    (void)pop32(ctx); return;"
+        ),
     }
 
     before = snapshot(args.out / "exe")
