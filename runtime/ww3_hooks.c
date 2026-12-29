@@ -31,6 +31,8 @@
 #include <string.h>
 
 #define WW3_VA_CANVAS_PTR         0x00928cc0u
+#define WW3_VA_GSELECTION_MAP     0x008c2080u
+#define WW3_VA_ATTACHED_OBJ       0x008c1b78u
 #define WW3_VA_GUITEXTEDIT_VTABLE 0x007f7c4cu
 #define WW3_VA_SLTEXTEDIT_VTABLE  0x007d327cu
 #define WW3_VA_MV_FORWARD         0x00921ec0u
@@ -323,6 +325,31 @@ void ww3_hooks_pre_render(WWProcess* p) {
     ww3_hooks_sync_widescreen(p, canvas_va);
 }
 
+static bool query_has_selection(WWProcess* p) {
+    if (!va_readable(p, WW3_VA_GSELECTION_MAP, 4u)) return false;
+    uint32_t map_va = mem_rd32(p->cpu.mem, WW3_VA_GSELECTION_MAP);
+    if (!map_va || !va_readable(p, map_va + 4u, 4u)) return false;
+    uint32_t head = mem_rd32(p->cpu.mem, map_va + 4u);
+    if (!head || !va_readable(p, head + 0x1eu, 1u)) return false;
+    uint32_t node = mem_rd32(p->cpu.mem, head + 4u); // _Myhead->_Parent (root)
+    for (int step = 0; step < 32 && node && node != head; step++) {
+        if (!va_readable(p, node + 0x1eu, 1u)) return false;
+        if (mem_rd8(p->cpu.mem, node + 0x1du) != 0u) break; // _Isnil
+        int32_t key = (int32_t)mem_rd32(p->cpu.mem, node + 0x0cu);
+        if (key == 0) {
+            uint32_t sel_list = mem_rd32(p->cpu.mem, node + 0x10u);
+            if (!sel_list || !va_readable(p, sel_list + 0x3cu, 4u)) return false;
+            uint32_t vec = mem_rd32(p->cpu.mem, sel_list + 0x38u);
+            if (!vec || !va_readable(p, vec + 0x0cu, 4u)) return false;
+            uint32_t beg = mem_rd32(p->cpu.mem, vec + 4u);
+            uint32_t end = mem_rd32(p->cpu.mem, vec + 8u);
+            return end > beg && (end - beg) <= 4096u * 4u;
+        }
+        node = (0 < key) ? mem_rd32(p->cpu.mem, node + 0u) : mem_rd32(p->cpu.mem, node + 8u);
+    }
+    return false;
+}
+
 void ww3_hooks_tick(WWProcess* p) {
     if (!p || !p->cpu.mem) return;
     if (!va_readable(p, WW3_VA_CANVAS_PTR, 4u)) return;
@@ -366,8 +393,16 @@ void ww3_hooks_tick(WWProcess* p) {
     p->in_gameplay_gui = in_play;
     if (in_play) {
         p->last_gameplay_frame = p->frame_count;
+        uint32_t attached = va_readable(p, WW3_VA_ATTACHED_OBJ, 4u)
+            ? mem_rd32(p->cpu.mem, WW3_VA_ATTACHED_OBJ) : 0u;
+        p->placing_building = (attached != 0u);
+        p->can_rotate_building = (attached != 0u);
+        p->has_selection = query_has_selection(p);
     } else {
         p->last_menu_frame = p->frame_count;
+        p->placing_building = false;
+        p->can_rotate_building = false;
+        p->has_selection = false;
     }
 
     // Auto-trigger soft keyboard ONLY when GuiTextEditCtrl / SLTextEditControl has focus

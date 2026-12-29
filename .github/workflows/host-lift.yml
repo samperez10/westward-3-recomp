@@ -1,0 +1,73 @@
+name: Host lift, build and CTests
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore: ['README.md', '**/*.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['README.md', '**/*.md', 'docs/**']
+  workflow_dispatch:
+
+jobs:
+  lift-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake clang zlib1g-dev p7zip-full \
+            libegl1-mesa-dev libgl1-mesa-dev
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pefile capstone unicorn
+
+      - name: Download retail archive from assets-ww3 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/ww3-archive /tmp/ww3
+          gh release download assets-ww3 --dir /tmp/ww3-archive --pattern "*.7z"
+          for arc in /tmp/ww3-archive/*.7z; do
+            7z x "$arc" -o/tmp/ww3 -y > /dev/null
+          done
+          RETAIL="$(dirname "$(find /tmp/ww3 -iname 'Westward_III*.exe' | head -n 1)")"
+          echo "RETAIL=${RETAIL}" >> "$GITHUB_ENV"
+          FL="$(find /tmp/ww3 -maxdepth 3 -type d -iname 'freelevels' | head -n 1 || true)"
+          echo "FREELEVELS=${FL}" >> "$GITHUB_ENV"
+          ls -la "${RETAIL}"
+
+      - name: Verify pinned hashes (retail + freelevels)
+        run: |
+          if [ -n "${FREELEVELS}" ] && [ -d "${FREELEVELS}" ]; then
+            python3 tools/verify_assets.py --dir "$RETAIL" --freelevels "$FREELEVELS"
+          else
+            python3 tools/verify_assets.py --dir "$RETAIL"
+          fi
+
+      - name: Gate 0 Unpack (PECompact2), Gate 1 Static Lift & Gate 2 Audit
+        run: |
+          python3 tools/unpack_pec2.py "$RETAIL/Westward_III .exe" -o work/Westward_III_unpacked.exe
+          python3 tools/ww3_lift.py work/Westward_III_unpacked.exe -o generated --retail-dir "$RETAIL" --tus 20
+          python3 tools/audit_lift.py generated/exe/recomp_manifest.json runtime --exe work/Westward_III_unpacked.exe
+
+      - name: Configure & Build (-O3)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DWW_OPT_LEVEL="-O3" \
+            -DWW_ASSETS="$RETAIL" \
+            -DWW_FREELEVELS="$FREELEVELS"
+          cmake --build build -j"$(nproc)"
+
+      - name: Run mandatory host CTests
+        run: |
+          ctest --test-dir build --output-on-failure -j2
+
+      - name: Upload host binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ww3-host
+          path: build/ww3_host
+          if-no-files-found: warn
