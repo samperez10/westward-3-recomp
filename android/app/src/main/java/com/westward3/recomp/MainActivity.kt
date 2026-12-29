@@ -183,7 +183,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     0 -> "Loading Westward III binary"
                     1 -> "Initializing Torque engine"
                     2 -> "Starting OpenGL & OpenAL"
-                    3 -> "Loading frontier assets"
+                    3 -> "Loading Gold Rush assets"
                     4 -> "Preparing 3D world"
                     else -> "Ready!"
                 }
@@ -540,7 +540,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val container = FrameLayout(this).apply {
             isClickable = true
         }
-        val backdrop = FrontierSplashBackdrop(this)
+        val backdrop = GoldRushSplashBackdrop(this)
         container.addView(backdrop, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
@@ -558,7 +558,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         col.addView(logo, LinearLayout.LayoutParams((180 * dp).toInt(), (180 * dp).toInt()))
 
         val subtitle = TextView(this).apply {
-            text = "HEROES OF THE FRONTIER"
+            text = "GOLD RUSH"
             setTextColor(Color.parseColor("#FFD9B372"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             letterSpacing = 0.22f
@@ -624,7 +624,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return container
     }
 
-    private class FrontierSplashBackdrop(context: Context) : View(context) {
+    private class GoldRushSplashBackdrop(context: Context) : View(context) {
         private var glowPulse = 0f
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1332,19 +1332,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun getRecompVersionName(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: "1.1.0"
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.3"
     } catch (_: Exception) {
-        "1.1.0"
+        "1.0.3"
     }
 
     @Suppress("DEPRECATION")
     private fun getRecompVersionHeader(): String = try {
         val pi = packageManager.getPackageInfo(packageName, 0)
-        val vn = pi.versionName ?: "1.1.0"
+        val vn = pi.versionName ?: "1.0.3"
         val vc = if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
         "version=v$vn ($vc)"
     } catch (_: Exception) {
-        "version=v1.1.0"
+        "version=v1.0.3"
     }
 
     private fun checkAndShowPreviousCrashReport(crashFile: File) {

@@ -10,7 +10,7 @@ def wwGenResDir = new File(repoRoot, 'inputs/res')
 def hasCcache = (System.getenv('WW_USE_CCACHE') == '1') || (new File('/usr/bin/ccache').exists())
 
 def wwVersionFile = new File(repoRoot, 'VERSION')
-def wwVersionName = wwVersionFile.exists() ? wwVersionFile.getText('UTF-8').trim() : '1.1.0'
+def wwVersionName = wwVersionFile.exists() ? wwVersionFile.getText('UTF-8').trim() : '1.0.3'
 def wwVersionCode = 1
 try {
     def proc = ['git', '-C', repoRoot.absolutePath, 'rev-list', '--count', 'HEAD'].execute()
