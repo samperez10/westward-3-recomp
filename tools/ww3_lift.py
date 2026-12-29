@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Westward III: Gold Rush (Sandlot Games, Torque, DSO v36) static lifter driver.
+
+Lifts the Gate-0 unpacked PE32 (`work/Westward_III_unpacked.exe`, produced by
+`tools/unpack_pec2.py`) into C11 translation units via `tools/lift.py`.
+
+Seeding policy (Gate 1):
+  required  - Real OEP (0x00718616), TLS callbacks, MSVC RTTI vtables in .rdata
+  optional  - .rdata/.data function-pointer tables (_initterm / ConsoleConstructor /
+              dispatch tables) + 16-byte 0xCC/0x90/0xC3-preceded entries in .text
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import struct
+import sys
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS_DIR))
+
+import pefile
+from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+from lift import lift_module
+
+EXPECTED_SHA256 = "f480ee819e1045aee292ea370f36dbd54722cdfa7bbf0ca99ded3e5fbfdae468"
+DEFAULT_TUS = 20
+
+# Verified directly in work/Westward_III_unpacked.exe:
+#   0x0071204f: cmp ecx, dword ptr [0x008b4430]; jne 0x712059; repz ret
+WW3_INLINE_COOKIE_VA = 0x0071204F
+WW3_COOKIE_GLOBAL_VA = 0x008B4430
+
+API_NAME_RE = re.compile(r"^(?:gl|wgl|glu|al|alc|alut)[A-Z][A-Za-z0-9_]{2,}$")
+
+DYNAMIC_PROBES = {
+    "mciSendStringA", "mciSendCommandA", "mciGetErrorStringA", "mciGetDeviceID",
+    "auxGetDevs", "auxGetNumDevs", "auxGetVolume", "auxSetVolume",
+    "mixerOpen", "mixerClose", "mixerGetNumDevs", "mixerSetControlDetails",
+    "waveOutOpen", "waveOutClose", "waveOutWrite", "waveOutReset",
+    "timeSetEvent", "timeKillEvent", "timeGetDevCaps",
+    "GetVolumeInformationA", "GetFileAttributesA", "GetFileAttributesW",
+    "GetDriveTypeA", "GetLogicalDrives", "SetVolumeLabelA",
+    "ShellExecuteA", "ShellExecuteW", "SHGetFolderPathA", "SHGetSpecialFolderLocation",
+    "SHGetPathFromIDListA", "SHGetPathFromIDListW",
+    "CoCreateInstance", "CoInitialize", "CoUninitialize", "OleInitialize",
+    "CoTaskMemFree", "SysAllocString", "SysFreeString", "VariantClear",
+    "DirectInput8Create", "DirectDrawCreate", "DirectSoundCreate",
+    "GetSystemMetrics", "GetVersion", "GetVersionExA", "GlobalMemoryStatus",
+    "GetDiskFreeSpaceA", "CreateFontA", "CreateFontIndirectA",
+    "wglCreateContext", "wglMakeCurrent", "wglSwapBuffers", "wglGetProcAddress",
+    "wglDeleteContext", "SwapBuffers", "mciGetErrorStringW",
+    "CorExitProcess", "GetActiveWindow", "GetLastActivePopup",
+    "GetProcessWindowStation", "GetUserObjectInformationA", "MessageBoxW",
+    "EncodePointer", "DecodePointer", "FlsAlloc", "FlsGetValue", "FlsSetValue", "FlsFree",
+}
+
+_GOOD_START_MNEMS = {
+    "push", "mov", "sub", "lea", "xor", "cmp", "test", "fld", "movzx", "movsx",
+    "jmp", "call", "ret", "retn", "and", "or", "inc", "dec", "add", "fldz",
+    "fld1", "fild", "nop",
+}
+_BAD_BODY_MNEMS = {
+    "int3", "hlt", "in", "out", "insb", "outsb", "iret", "iretd", "cli", "sti",
+    "arpl", "bound", "aam", "aad", "daa", "das", "aaa", "aas", "into", "les",
+    "lds", "salc", "icebp", "ud2",
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def snapshot(out_dir: Path) -> dict[Path, tuple[int, int, str]]:
+    seen: dict[Path, tuple[int, int, str]] = {}
+    if out_dir.is_dir():
+        for f in out_dir.rglob("*"):
+            if f.is_file():
+                st = f.stat()
+                seen[f] = (st.st_mtime_ns, st.st_size, sha256_file(f))
+    return seen
+
+
+def restore_unchanged(before: dict[Path, tuple[int, int, str]]) -> int:
+    import os
+    kept = 0
+    for path, (mtime_ns, size, digest) in before.items():
+        if not path.is_file():
+            continue
+        if path.stat().st_size != size or sha256_file(path) != digest:
+            continue
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+        kept += 1
+    return kept
+
+
+def _exec_ranges(pe: pefile.PE) -> list[tuple[int, int]]:
+    base = pe.OPTIONAL_HEADER.ImageBase
+    out = []
+    for s in pe.sections:
+        name = s.Name.rstrip(b"\x00")
+        if (s.Characteristics & 0x20000020) or name.startswith(b".text"):
+            out.append((base + s.VirtualAddress, base + s.VirtualAddress + s.Misc_VirtualSize))
+    return out
+
+
+def collect_rtti_vtable_targets(pe: pefile.PE) -> set[int]:
+    """Function pointers inside MSVC RTTI vtables (TypeDescriptor -> COL -> entries)."""
+    base = pe.OPTIONAL_HEADER.ImageBase
+    exec_ranges = _exec_ranges(pe)
+
+    def is_exec(va: int) -> bool:
+        return any(lo <= va < hi for lo, hi in exec_ranges)
+
+    rdata = next((s for s in pe.sections if s.Name.rstrip(b"\x00") == b".rdata"), None)
+    data = next((s for s in pe.sections if s.Name.rstrip(b"\x00") == b".data"), None)
+    if not rdata or not data:
+        return set()
+
+    r_va = base + rdata.VirtualAddress
+    r_buf = rdata.get_data()[: rdata.Misc_VirtualSize]
+    d_va = base + data.VirtualAddress
+    d_buf = data.get_data()[: data.Misc_VirtualSize]
+
+    td_vas = {
+        d_va + off - 8
+        for off in range(0, max(0, len(d_buf) - 8))
+        if d_buf[off : off + 4] in (b".?AV", b".?AU")
+    }
+
+    col_vas: set[int] = set()
+    for off in range(0, max(0, len(r_buf) - 20), 4):
+        try:
+            sig, offset, _cd, p_td, _p_cd = struct.unpack_from("<IIIII", r_buf, off)
+        except struct.error:
+            break
+        if sig == 0 and offset < 0x1000 and p_td in td_vas:
+            col_vas.add(r_va + off)
+
+    targets: set[int] = set()
+    for off in range(0, max(0, len(r_buf) - 8), 4):
+        if struct.unpack_from("<I", r_buf, off)[0] in col_vas:
+            p = off + 4
+            while p <= len(r_buf) - 4:
+                fn = struct.unpack_from("<I", r_buf, p)[0]
+                if not is_exec(fn):
+                    break
+                targets.add(fn)
+                p += 4
+    return targets
+
+
+def collect_pointer_tables(pe: pefile.PE, min_run: int = 3, max_entries: int = 25000) -> set[int]:
+    """Runs of absolute code pointers in .rdata/.data: _initterm arrays, vtables, dispatch tables."""
+    base = pe.OPTIONAL_HEADER.ImageBase
+    exec_ranges = _exec_ranges(pe)
+
+    def is_exec(va: int) -> bool:
+        return any(lo <= va < hi for lo, hi in exec_ranges)
+
+    found: set[int] = set()
+    for s in pe.sections:
+        name = s.Name.rstrip(b"\x00")
+        if name not in (b".rdata", b".data"):
+            continue
+        buf = s.get_data()[: s.Misc_VirtualSize]
+        run: list[int] = []
+        for off in range(0, max(0, len(buf) - 4), 4):
+            val = struct.unpack_from("<I", buf, off)[0]
+            if is_exec(val):
+                run.append(val)
+                continue
+            if len(run) >= min_run:
+                found.update(run)
+                if len(found) > max_entries:
+                    return found
+            run = []
+        if len(run) >= min_run:
+            found.update(run)
+    return found
+
+
+def collect_tls_callbacks(pe: pefile.PE) -> set[int]:
+    out: set[int] = set()
+    try:
+        tls = pe.DIRECTORY_ENTRY_TLS.struct
+    except Exception:
+        return out
+    va = tls.AddressOfCallBacks - pe.OPTIONAL_HEADER.ImageBase
+    try:
+        off = pe.get_offset_from_rva(va)
+    except Exception:
+        return out
+    data = pe.__data__
+    for i in range(0, 64 * 4, 4):
+        p = off + i
+        if p + 4 > len(data):
+            break
+        cb = struct.unpack_from("<I", data, p)[0]
+        if cb == 0:
+            break
+        out.add(cb)
+    return out
+
+
+def collect_aligned_entries(pe: pefile.PE) -> set[int]:
+    """16-byte 0xCC/0x90/0xC3-preceded candidate entries in .text (optional seeds)."""
+    base = pe.OPTIONAL_HEADER.ImageBase
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    text = next((s for s in pe.sections if s.Name.rstrip(b"\x00") == b".text"), None)
+    if not text:
+        return set()
+    text_lo = base + text.VirtualAddress
+    data = text.get_data()[: text.Misc_VirtualSize]
+    out: set[int] = set()
+    for off in range(16, max(0, len(data) - 16), 16):
+        if data[off - 1] not in (0xCC, 0x90, 0xC3):
+            continue
+        if data[off] in (0xCC, 0x00, 0x90):
+            continue
+        va = text_lo + off
+        insns = list(md.disasm(data[off : off + 64], va))
+        if not insns or insns[0].mnemonic not in _GOOD_START_MNEMS:
+            continue
+        ok = True
+        for ins in insns[:12]:
+            if ins.mnemonic in _BAD_BODY_MNEMS:
+                ok = False
+                break
+            if ins.mnemonic in ("ret", "retn", "jmp"):
+                break
+        if ok:
+            out.add(va)
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("exe", type=Path, help="Unpacked Westward_III_unpacked.exe (from unpack_pec2.py)")
+    ap.add_argument("-o", "--out", type=Path, required=True, help="Output directory (e.g. generated)")
+    ap.add_argument("--retail-dir", type=Path, default=None,
+                    help="Retail directory containing opengl2d3d.dll (defaults to exe parent)")
+    ap.add_argument("--tus", type=int, default=DEFAULT_TUS)
+    ap.add_argument("--expect-sha256", default=EXPECTED_SHA256)
+    ap.add_argument("--allow-other-input", action="store_true")
+    ap.add_argument("--skip-cc-sweep", action="store_true")
+    ap.add_argument("--no-pointer-tables", action="store_true")
+    args = ap.parse_args()
+
+    got = sha256_file(args.exe)
+    if got != args.expect_sha256:
+        print(f"[ww3_lift] input sha256 {got}", file=sys.stderr)
+        print(f"[ww3_lift] expected     {args.expect_sha256}", file=sys.stderr)
+        if not args.allow_other_input:
+            print("[ww3_lift] refusing to lift a different build "
+                  "(pass --allow-other-input to override)", file=sys.stderr)
+            return 2
+
+    pe = pefile.PE(str(args.exe))
+    base = pe.OPTIONAL_HEADER.ImageBase
+    oep = base + pe.OPTIONAL_HEADER.AddressOfEntryPoint
+    exec_ranges = _exec_ranges(pe)
+
+    def in_code(va: int) -> bool:
+        return any(lo <= va < hi for lo, hi in exec_ranges)
+
+    rtti = collect_rtti_vtable_targets(pe)
+    ptr_tables = collect_pointer_tables(pe)
+    tls = collect_tls_callbacks(pe)
+
+    required = {v for v in ({oep} | rtti | tls) if in_code(v)}
+    optional = set() if args.no_pointer_tables else {v for v in ptr_tables if in_code(v)}
+    cc = set() if args.skip_cc_sweep else collect_aligned_entries(pe)
+    optional |= cc
+
+    print(
+        f"[ww3_lift] oep={oep:#010x} required={len(required)} "
+        f"(rtti={len(rtti)} tls={len(tls)}) optional={len(optional)} "
+        f"(ptr_tables={len(ptr_tables)} cc={len(cc)})",
+        flush=True,
+    )
+
+    # Start clean with zero unverified WW2 overrides; WW3-specific verified HLEs are added only after inspection.
+    ww3_hle_bodies: dict[int, str] = {}
+
+    before = snapshot(args.out / "exe")
+    try:
+        result = lift_module(
+            pe,
+            "exe",
+            args.out / "exe",
+            required,
+            {},
+            args.tus,
+            prefix="ww3",
+            static_setjmp_va=0,
+            static_longjmp_va=0,
+            hook_vas=None,
+            fn_prefix="",
+            optional_seeds=optional,
+            securom_peepholes=False,
+            allow_missing_seeds=True,
+            hle_bodies=ww3_hle_bodies,
+            inline_cookie_va=WW3_INLINE_COOKIE_VA,
+            cookie_global_va=WW3_COOKIE_GLOBAL_VA,
+            safe_vector_iter=True,
+        )
+    except RuntimeError as e:
+        print(f"[ww3_lift] FAILED: {e}", file=sys.stderr)
+        return 1
+
+    kept = restore_unchanged(before)
+    if kept:
+        print(f"[ww3_lift] {kept} output file(s) unchanged, timestamps preserved", flush=True)
+
+    header = [
+        "#pragma once",
+        f"#define WW3_EXE_IMAGE_BASE 0x{result['image_base']:08x}u",
+        f"#define WW3_EXE_IMAGE_SIZE 0x{result['image_size']:08x}u",
+        f"#define WW3_EXE_ENTRY {result['oep']}u",
+    ]
+    (args.out / "ww3_images.h").write_text("\n".join(header) + "\n")
+
+    manifest_path = args.out / "exe" / "recomp_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(
+        {
+            "input_file": args.exe.name,
+            "input_size": args.exe.stat().st_size,
+            "input_sha256": got,
+            "tool": "tools/ww3_lift.py",
+            "tool_sha256": sha256_file(Path(__file__)),
+            "lifter_sha256": sha256_file(TOOLS_DIR / "lift.py"),
+            "securom_peepholes": False,
+            "inline_cookie_va": f"0x{WW3_INLINE_COOKIE_VA:08x}",
+            "cookie_global_va": f"0x{WW3_COOKIE_GLOBAL_VA:08x}",
+            "seeds": {
+                "required": len(required),
+                "rtti": len(rtti),
+                "tls": len(tls),
+                "optional": len(optional),
+                "pointer_tables": len(ptr_tables),
+                "cc": len(cc),
+            },
+        }
+    )
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    # Build runtime export name table for fake PE module images (ww3_modules.c)
+    raw_exe = args.exe.read_bytes()
+    names: set[str] = set()
+    for entry in pe.DIRECTORY_ENTRY_IMPORT:
+        for imp in entry.imports:
+            if imp.name:
+                names.add(imp.name.decode("latin1"))
+    for m in re.finditer(rb"[\x20-\x7e]{4,}", raw_exe):
+        text = m.group(0).decode("latin1")
+        if API_NAME_RE.match(text):
+            names.add(text)
+
+    retail_dir = args.retail_dir or args.exe.parent
+    gl_wrapper = retail_dir / "opengl2d3d.dll"
+    if gl_wrapper.is_file():
+        try:
+            for e in pefile.PE(str(gl_wrapper)).DIRECTORY_ENTRY_EXPORT.symbols:
+                if e.name:
+                    names.add(e.name.decode("latin1"))
+        except Exception as exc:
+            print(f"[ww3_lift] wrapper exports unavailable: {exc}", file=sys.stderr)
+    else:
+        print(f"[ww3_lift] WARNING: opengl2d3d.dll not found in {retail_dir} (pass --retail-dir)", file=sys.stderr)
+
+    names.update(DYNAMIC_PROBES)
+    ident_re = re.compile(rb"[A-Za-z_][A-Za-z0-9_]{2,63}")
+    for hit in re.finditer(rb"\.dll", raw_exe, re.I):
+        lo = max(0, hit.start() - 1024)
+        for m in ident_re.finditer(raw_exe[lo : hit.start() + 1024]):
+            text = m.group(0).decode("latin1")
+            if 3 <= len(text) <= 48 and not text.lower().endswith("dll"):
+                names.add(text)
+
+    ordered = sorted(names)
+    lines = [
+        "#pragma once",
+        "/* Generated by tools/ww3_lift.py. Names exported by the runtime",
+        " * module images; see runtime/ww3_modules.c. */",
+        f"static const unsigned k_ww3_export_name_count = {len(ordered)};",
+        "static const char* const k_ww3_export_names[] = {",
+    ]
+    for n in ordered:
+        lines.append(f'    "{n}",')
+    lines.append("};")
+    (args.out / "exe" / "ww3_export_names.h").write_text("\n".join(lines) + "\n")
+    print(f"[ww3_lift] export names: {len(ordered)}", flush=True)
+
+    # GL stdcall arity table from shipped opengl2d3d.dll
+    arity: dict[str, int] = {}
+    if gl_wrapper.is_file():
+        try:
+            gpe = pefile.PE(str(gl_wrapper))
+            for e in gpe.DIRECTORY_ENTRY_EXPORT.symbols:
+                if not e.name:
+                    continue
+                m = re.fullmatch(r"_([A-Za-z0-9_]+)@(\d+)", e.name.decode("latin1"))
+                if m:
+                    arity[m.group(1)] = int(m.group(2)) // 4
+        except Exception as exc:
+            print(f"[ww3_lift] gl arity unavailable: {exc}", file=sys.stderr)
+
+    alines = [
+        "#pragma once",
+        "/* Generated by tools/ww3_lift.py from the shipped opengl2d3d.dll",
+        " * stdcall decorations. Sorted by name; bsearch in ww3_gl.c. */",
+        "typedef struct { const char* name; unsigned char nargs; } WW3GlArity;",
+        "static const WW3GlArity k_ww3_gl_arity[] = {",
+    ]
+    if arity:
+        for nm in sorted(arity):
+            alines.append(f'    {{ "{nm}", {arity[nm]} }},')
+    else:
+        alines.append('    { "", 0 }, /* placeholder: no opengl2d3d.dll found */')
+    alines.append("};")
+    (args.out / "exe" / "ww3_gl_arity.h").write_text("\n".join(alines) + "\n")
+    print(f"[ww3_lift] gl arity entries: {len(arity)}", flush=True)
+
+    print(
+        f"[ww3_lift] LIFT OK funcs={result['functions']} insns={result['emitted_instructions']} "
+        f"tus={result['tus']} simd={sum(result['simd_emitted'].values())} "
+        f"unhandled={sum(result['unhandled_mnemonics'].values())} "
+        f"image_bin={result['image_bin_bytes']:,}B",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
